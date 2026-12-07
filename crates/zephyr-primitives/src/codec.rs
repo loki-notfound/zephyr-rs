@@ -14,6 +14,8 @@ pub enum CodecError {
     NonCanonicalVarint,
     /// A length did not fit the destination type.
     LengthOverflow,
+    /// A variant tag was not one of the known discriminator bytes.
+    UnknownVariantTag(u8),
     /// The reader was not fully consumed.
     TrailingBytes,
 }
@@ -25,6 +27,9 @@ impl fmt::Display for CodecError {
             Self::VarintOverflow => "varint overflow",
             Self::NonCanonicalVarint => "non-canonical varint",
             Self::LengthOverflow => "length overflow",
+            Self::UnknownVariantTag(tag) => {
+                return write!(f, "unknown variant tag 0x{tag:02x}");
+            }
             Self::TrailingBytes => "trailing bytes after value",
         })
     }
@@ -57,6 +62,12 @@ impl<'a> Reader<'a> {
     #[must_use]
     pub const fn remaining(&self) -> usize {
         self.input.len() - self.position
+    }
+
+    /// Borrow the unconsumed input.
+    #[must_use]
+    pub fn rest(&self) -> &'a [u8] {
+        &self.input[self.position..]
     }
 
     /// Read one byte.

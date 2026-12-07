@@ -580,6 +580,11 @@ dependencies = [
 [[package]]
 name = "zephyr-primitives"
 version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha3",
+]
 
 [[package]]
 name = "zephyr-wallet"

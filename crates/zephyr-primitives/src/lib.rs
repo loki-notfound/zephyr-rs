@@ -14,7 +14,9 @@ pub mod amount;
 pub mod asset;
 pub mod codec;
 pub mod hardforks;
+pub mod hash;
 pub mod network;
+pub mod types;
 pub mod varint;
 
 pub use amount::{AtomicAmount, COIN, DISPLAY_DECIMAL_POINT};
@@ -26,4 +28,9 @@ pub use hardforks::{
     HF_VERSION_PAUSE, HF_VERSION_PR_UPDATE, HF_VERSION_V11, HF_VERSION_V11_FORK_HEIGHT,
     HF_VERSION_V5, HF_VERSION_V6, HF_VERSION_V7, YIELD_FORK_HEIGHT,
 };
+pub use hash::{cn_fast_hash, hash_three, tree_hash, Hash, NULL_HASH};
 pub use network::{Network, NetworkConfig};
+pub use types::{
+    pricing_record_size, Block, BlockHeader, Signature, Transaction, TransactionPrefix, TxIn,
+    TxOut, TxOutTarget, TxOutToScript,
+};
