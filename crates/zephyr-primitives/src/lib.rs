@@ -1,0 +1,29 @@
+//! Core Zephyr Protocol primitives.
+//!
+//! This crate is `no_std` compatible unless the `std` feature is enabled. It
+//! contains the network and hard-fork constants extracted from the C++
+//! reference implementation, the multi-asset identifiers, atomic amount
+//! helpers, and CryptoNote binary codecs.
+#![cfg_attr(not(feature = "std"), no_std)]
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+extern crate alloc;
+
+pub mod amount;
+pub mod asset;
+pub mod codec;
+pub mod hardforks;
+pub mod network;
+pub mod varint;
+
+pub use amount::{AtomicAmount, COIN, DISPLAY_DECIMAL_POINT};
+pub use asset::Asset;
+pub use codec::{CodecError, Reader, Writer};
+pub use hardforks::{
+    fork_height_for_version, fork_version_for_height, HardFork, HardForkSchedule,
+    AUDIT_FORK_HEIGHT, HF_VERSION_AUDIT, HF_VERSION_AUDIT_EXTENSION, HF_VERSION_DJED,
+    HF_VERSION_PAUSE, HF_VERSION_PR_UPDATE, HF_VERSION_V11, HF_VERSION_V11_FORK_HEIGHT,
+    HF_VERSION_V5, HF_VERSION_V6, HF_VERSION_V7, YIELD_FORK_HEIGHT,
+};
+pub use network::{Network, NetworkConfig};

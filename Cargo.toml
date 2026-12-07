@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/zephyr-primitives",
+    "crates/zephyr-oracle",
+    "crates/zephyr-djed",
+    "crates/zephyr-crypto",
+    "crates/zephyr-wallet",
+    "crates/zephyr-node",
+    "crates/zephyr-diff-oracle",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "MIT"
+repository = "https://github.com/loki-notfound/zephyr-rs"
+authors = ["Loki Notfound <loki-notfound@proton.me>"]
+
+[workspace.dependencies]
+zephyr-primitives = { path = "crates/zephyr-primitives" }
+zephyr-oracle = { path = "crates/zephyr-oracle" }
+zephyr-djed = { path = "crates/zephyr-djed" }
+zephyr-crypto = { path = "crates/zephyr-crypto" }
+zephyr-wallet = { path = "crates/zephyr-wallet" }
+zephyr-node = { path = "crates/zephyr-node" }
+zephyr-diff-oracle = { path = "crates/zephyr-diff-oracle" }
+
+curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "precomputed-tables"] }
+redb = "=2.6.4"
+rsa = { version = "0.9.10", features = ["sha2"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+sha3 = "0.10"
+thiserror = "2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+# Numeric constants mirror the C++ consensus code one to one.
+unreadable_literal = "allow"
+# Protocol integers are intentionally explicit.
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"

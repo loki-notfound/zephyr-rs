@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.redb
+*.redb.lock
+.DS_Store
+__pycache__/
+*.pyc
+tools/__pycache__/

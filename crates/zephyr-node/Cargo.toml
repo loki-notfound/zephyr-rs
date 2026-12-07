@@ -1,0 +1,24 @@
+[package]
+name = "zephyr-node"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Pure Rust Zephyr node storage and restricted JSON-RPC surface"
+
+[features]
+default = ["std"]
+std = ["zephyr-oracle/std", "zephyr-primitives/std"]
+
+[dependencies]
+redb.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zephyr-oracle.workspace = true
+zephyr-primitives.workspace = true
+
+[lints]
+workspace = true

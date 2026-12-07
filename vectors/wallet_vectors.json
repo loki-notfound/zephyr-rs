@@ -1,0 +1,66 @@
+{
+  "integrated_addresses": [
+    {
+      "address": "ZEPHiizqSJ5EKcQhK9YY3ADxXwZoXwcQiBT468yGtTFtBQ1Udzjz6dn2c7mvRak6uu1pjAWDN3h3oTgtDgYfbkzoiZPWyB5TbPo1WFrTzgnfinF3c",
+      "payment_id": "0102030405060708"
+    }
+  ],
+  "metadata": {
+    "extractor": "0.1.0",
+    "fetched_at_unix": 1796681437,
+    "network": "mainnet",
+    "source": "https://zph-dev.parnote.org",
+    "tip_height": 637602
+  },
+  "network": "mainnet",
+  "primary_outputs": [
+    {
+      "derivation": "af97feb0ef4a995661e65cd2fe89fc1f53ead8b3bb95818da9c9c9070bd02cf9",
+      "index": 0,
+      "key_image": "53eb486fc6b7fe73bdceb0766ae60726393555336a4f4e8f8365b5ff01dcb493",
+      "public_key": "96f8439c70fb854d2290a0c5efd01b36da9931454d2fc5191f7bf39b260f6bf6",
+      "view_tag": 255
+    },
+    {
+      "derivation": "af97feb0ef4a995661e65cd2fe89fc1f53ead8b3bb95818da9c9c9070bd02cf9",
+      "index": 1,
+      "key_image": "8f73a516b06a1280e2c2388fd568373a15dc1c0d3672abb89db20dac657d50f7",
+      "public_key": "7947fae42e88c4f460d583daf619fff7ccebbda0921e21fc3b6476602622139a",
+      "view_tag": 213
+    }
+  ],
+  "spend_public": "a3524fa3e97cf8de46f14d77b9602958035b3e78bdfe9cd61d2f3e2863830e34",
+  "spend_secret": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f0f",
+  "standard_address": "ZEPHYR37RYSUR9qTrJrZqNM2UVSSRFBwBMCMKHAMMkKX7kpdPdxGix8SdDUjfJp84sgP29gyPo7R8QmHH3cwUgGXLmFqLbbs5gW5P",
+  "subaddress_outputs": [
+    {
+      "derivation": "af97feb0ef4a995661e65cd2fe89fc1f53ead8b3bb95818da9c9c9070bd02cf9",
+      "index": 0,
+      "key_image": "cdf7667f9dcaaa8054f109e1d67cdf14757822344c60dc86235277fdaa061b1b",
+      "public_key": "2b4dd9591b8aa91005e5beeedc5fb31311b29de7635092f218bc71dfffc3ef2e",
+      "view_tag": 255
+    },
+    {
+      "derivation": "af97feb0ef4a995661e65cd2fe89fc1f53ead8b3bb95818da9c9c9070bd02cf9",
+      "index": 1,
+      "key_image": "52f5cb99cd36a20ec9d9fcee9e54d989349fc669496fde91d487c7bf0ddf254d",
+      "public_key": "2d30e9277baba871ec62b0d5b7c06574f1154ea7be00c10046160f2810e3a336",
+      "view_tag": 213
+    }
+  ],
+  "subaddresses": [
+    {
+      "address": "ZEPHs7i3k7NQw4drMdoXKLd8VPMgcg9u7dMkjTEvebpzV4mUy5FibhF2hSbbWRZe5Y6cDUNv1QXrhTdJnJFyBZ5tg65JVf7MK2j",
+      "major": 0,
+      "minor": 1,
+      "spend_public": "250dcc9d8f14ad341815af8fd8007f3793c30b96d95e87130dc2fd5fa7ca133b",
+      "view_public": "56c3892e0a25b4156d3e9f5b2185e2f05f39b5f29f2fb1b8ada1392be9b055b4"
+    }
+  ],
+  "tx_key": {
+    "tx_public": "f23ef91d58f775717146b44cd943b3caa76f79330b48cdbc658b2dd088267338",
+    "tx_secret": "0a0b0c0d0e0f101112131415161718191a1b1c1d1e1f2021222324252627280e"
+  },
+  "view_public": "0cb1099932c1f272f9b804eb6f80aee5dc229f8e128b6797ccf4f87627cabbb0",
+  "view_secret": "0f1e1d1c1b1a191817161514131211100f0e0d0c0b0a09080706050403020100"
+}

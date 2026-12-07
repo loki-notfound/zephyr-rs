@@ -1,0 +1,36 @@
+[package]
+name = "zephyr-diff-oracle"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Differential test harness and golden vector loader for zephyr-rs"
+
+[features]
+default = ["std"]
+std = [
+    "zephyr-crypto/std",
+    "zephyr-djed/std",
+    "zephyr-node/std",
+    "zephyr-oracle/std",
+    "zephyr-primitives/std",
+    "zephyr-wallet/std",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+thiserror.workspace = true
+zephyr-crypto.workspace = true
+zephyr-djed.workspace = true
+zephyr-node.workspace = true
+zephyr-oracle.workspace = true
+zephyr-primitives.workspace = true
+zephyr-wallet.workspace = true
+
+[lints]
+workspace = true

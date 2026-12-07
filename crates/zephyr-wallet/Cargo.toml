@@ -1,0 +1,21 @@
+[package]
+name = "zephyr-wallet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Multi-asset Zephyr wallet scanning, balances, and reorg rollback"
+
+[features]
+default = ["std"]
+std = ["zephyr-crypto/std", "zephyr-primitives/std"]
+
+[dependencies]
+thiserror.workspace = true
+zephyr-crypto.workspace = true
+zephyr-primitives.workspace = true
+
+[lints]
+workspace = true
