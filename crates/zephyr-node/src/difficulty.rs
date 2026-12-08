@@ -1,25 +1,48 @@
 //! Difficulty and block weight policy ported from the C++ reference.
 //!
-//! The functions here mirror three read-only helpers used by
-//! `core_rpc_server::on_get_info`:
+//! The functions here mirror the read-only helpers used by
+//! `core_rpc_server::on_get_info` and `Blockchain::get_difficulty_for_next_block`:
 //!
-//! - `next_difficulty_v2` from
-//!   `../reference/zephyr/src/cryptonote_basic/difficulty.cpp`, the LWMA
-//!   retarget used from hard fork 2 onward,
+//! - `next_difficulty` and `next_difficulty_v2` from
+//!   `../reference/zephyr/src/cryptonote_basic/difficulty.cpp`: the classic
+//!   CryptoNote retarget used while the next block is version 1, and the
+//!   LWMA retarget used from hard fork 2 onward,
 //! - `epee::misc_utils::median`, the even-size averaging rule used for the
 //!   short term block weight window,
 //! - `Blockchain::update_next_cumulative_weight_limit` for the short chain
 //!   branch, i.e. the block weight median and the doubled weight limit.
 //!
-//! The golden header window in `vectors/devnet_ma_window.json` records the
-//! difficulty that the C++ node computed for every captured height, so the
-//! retarget is verified block for block by the node parity tests instead of
-//! being taken on faith.
+//! The window sizes were re-verified against `cryptonote_config.h` for
+//! `ZR-06`: `DIFFICULTY_BLOCKS_COUNT_V2` is defined as `DIFFICULTY_WINDOW_V2`
+//! (70), not `DIFFICULTY_WINDOW_V2 + 1`, so `get_difficulty_for_next_block`
+//! hands `next_difficulty_v2` 70 entries and the helper resets `N` to 69 solve
+//! times. Reading 71 entries would fork from the reference. The v1 window is
+//! `DIFFICULTY_BLOCKS_COUNT = DIFFICULTY_WINDOW + DIFFICULTY_LAG` (735).
+//!
+//! The golden header window in `vectors/devnet_ma_window.json` runs at
+//! fixed difficulty one, so it does not exercise the retarget arithmetic;
+//! the unit tests below pin the window bookkeeping and hand computed
+//! reference values instead.
+
+use zephyr_primitives::hardforks::{fork_version_for_height, schedule};
+use zephyr_primitives::Network;
 
 use crate::storage::{NodeError, NodeStore};
 
 /// Number of blocks used by the LWMA v2 retarget, `DIFFICULTY_WINDOW_V2`.
 pub const DIFFICULTY_WINDOW_V2: usize = 70;
+/// Entries `get_difficulty_for_next_block` reads for the v2 retarget,
+/// `DIFFICULTY_BLOCKS_COUNT_V2`, which the C++ config defines as
+/// `DIFFICULTY_WINDOW_V2`.
+pub const DIFFICULTY_BLOCKS_COUNT_V2: usize = DIFFICULTY_WINDOW_V2;
+/// Number of blocks used by the v1 retarget, `DIFFICULTY_WINDOW`.
+pub const DIFFICULTY_WINDOW: usize = 720;
+/// `DIFFICULTY_LAG`.
+pub const DIFFICULTY_LAG: usize = 15;
+/// `DIFFICULTY_CUT`: timestamps cut from each end after sorting.
+pub const DIFFICULTY_CUT: usize = 60;
+/// Entries read for the v1 retarget, `DIFFICULTY_BLOCKS_COUNT`.
+pub const DIFFICULTY_BLOCKS_COUNT: usize = DIFFICULTY_WINDOW + DIFFICULTY_LAG;
 /// Number of blocks used by the short term block weight median,
 /// `CRYPTONOTE_REWARD_BLOCKS_WINDOW`.
 pub const REWARD_BLOCKS_WINDOW: usize = 100;
@@ -59,8 +82,10 @@ pub fn median(values: &[u64]) -> u64 {
 ///
 /// `timestamps` and `cumulative_difficulties` are the last up to 70 blocks in
 /// ascending height order and must have the same length. The C++ node feeds
-/// at most `DIFFICULTY_WINDOW_V2` entries to the helper; a longer input is
-/// truncated to the first 71 entries exactly like `resize(N + 1)`.
+/// exactly `DIFFICULTY_BLOCKS_COUNT_V2` (70) entries once the chain is long
+/// enough, so the helper always takes the `N = n - 1` branch and averages 69
+/// solve times; an input longer than 70 is truncated to the first 71
+/// entries exactly like `resize(N + 1)`, which only direct callers reach.
 ///
 /// Shorter inputs use the C++ short chain rule: fewer than six blocks return
 /// the genesis difficulty of one, and otherwise the effective window is
@@ -159,14 +184,126 @@ fn difficulty_from_f64(value: f64) -> u64 {
     value as u64
 }
 
+/// The classic CryptoNote retarget, `next_difficulty`, used while the next
+/// block is version 1.
+///
+/// The newest `DIFFICULTY_LAG` entries are cut by keeping the first
+/// `DIFFICULTY_WINDOW`, timestamps are sorted, `DIFFICULTY_CUT` outliers are
+/// trimmed from each end of a full window, and the work over the span is
+/// divided by the time span rounding up, in 256 bit arithmetic. The C++
+/// result is a 128 bit `difficulty_type`; it is saturated to `u64` here
+/// because the store keeps 64 bit per block difficulties, which the version
+/// 1 era never approaches.
+#[must_use]
+pub fn next_difficulty_v1(
+    timestamps: &[u64],
+    cumulative_difficulties: &[u128],
+    target_seconds: u64,
+) -> u64 {
+    let length = timestamps
+        .len()
+        .min(cumulative_difficulties.len())
+        .min(DIFFICULTY_WINDOW);
+    if length <= 1 {
+        return 1;
+    }
+    let mut sorted = timestamps[..length].to_vec();
+    sorted.sort_unstable();
+    let cumulative = &cumulative_difficulties[..length];
+    let kept = DIFFICULTY_WINDOW - 2 * DIFFICULTY_CUT;
+    let (cut_begin, cut_end) = if length <= kept {
+        (0, length)
+    } else {
+        let begin = (length - kept).div_ceil(2);
+        (begin, begin + kept)
+    };
+    let time_span = match sorted[cut_end - 1].wrapping_sub(sorted[cut_begin]) {
+        0 => 1,
+        span => span,
+    };
+    let total_work = cumulative[cut_end - 1].wrapping_sub(cumulative[cut_begin]);
+    // (total_work * target + time_span - 1) / time_span in 256 bits.
+    let (high, low) = widening_mul(total_work, u128::from(target_seconds));
+    let (high, low) = add_u128(high, low, u128::from(time_span - 1));
+    let Some(result) = div_u256_by_u64(high, low, time_span) else {
+        // `res > max128bit` returns zero in C++.
+        return 0;
+    };
+    u64::try_from(result).unwrap_or(u64::MAX)
+}
+
+fn widening_mul(left: u128, right: u128) -> (u128, u128) {
+    const MASK: u128 = u64::MAX as u128;
+    let (a1, a0) = (left >> 64, left & MASK);
+    let (b1, b0) = (right >> 64, right & MASK);
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let middle = (p00 >> 64) + (p01 & MASK) + (p10 & MASK);
+    let low = (p00 & MASK) | (middle << 64);
+    let high = p11 + (p01 >> 64) + (p10 >> 64) + (middle >> 64);
+    (high, low)
+}
+
+fn add_u128(high: u128, low: u128, addend: u128) -> (u128, u128) {
+    let (low, carry) = low.overflowing_add(addend);
+    (high.wrapping_add(u128::from(carry)), low)
+}
+
+/// Divide a 256 bit value by a 64 bit divisor, returning `None` when the
+/// quotient does not fit in 128 bits.
+fn div_u256_by_u64(high: u128, low: u128, divisor: u64) -> Option<u128> {
+    let divisor = u128::from(divisor);
+    if high >= divisor {
+        return None;
+    }
+    // Schoolbook division in 64 bit digits.
+    let digits = [(low & u128::from(u64::MAX)), low >> 64];
+    let mut remainder = high;
+    let mut quotient = 0_u128;
+    for digit in digits.iter().rev() {
+        let current = (remainder << 64) | digit;
+        quotient = (quotient << 64) | (current / divisor);
+        remainder = current % divisor;
+    }
+    Some(quotient)
+}
+
+/// The hard fork version of the next block for the chain in `store`.
+///
+/// `get_difficulty_for_next_block` reads `get_current_hard_fork_version()`,
+/// which after the tip has been added is the version scheduled for the next
+/// height. A network without a static schedule (fakechain) follows the
+/// version of its tip.
+pub fn next_block_version(store: &NodeStore, network: Network) -> Result<u8, NodeError> {
+    let chain_height = store.chain_height()?;
+    if schedule(network).forks.is_empty() {
+        return Ok(match store.tip()? {
+            Some((height, _)) => store
+                .height_meta(height)?
+                .map_or(1, |meta| meta.major_version.max(1)),
+            None => 1,
+        });
+    }
+    Ok(fork_version_for_height(network, chain_height))
+}
+
 /// The next block difficulty for the chain stored in `store`.
 ///
 /// This is the single store backed retarget used by the P2P shadow sync, the
 /// RPC `get_info` handler, and (through `ValidatorConfig::fixed_difficulty`)
-/// the block validator. `fixed` mirrors `zephyrd --fixed-difficulty`. The
-/// window is the last `DIFFICULTY_WINDOW_V2` blocks above genesis, exactly
-/// like `Blockchain::get_difficulty_for_next_block` on a fresh chain.
-pub fn next_difficulty_for_store(store: &NodeStore, fixed: Option<u64>) -> Result<u64, NodeError> {
+/// the block validator. `fixed` mirrors `zephyrd --fixed-difficulty`.
+/// `hf_version` is the version of the next block (see
+/// [`next_block_version`]): version 1 reads the last
+/// `DIFFICULTY_BLOCKS_COUNT` (735) blocks for the classic retarget, later
+/// versions the last `DIFFICULTY_BLOCKS_COUNT_V2` (70) for LWMA. Genesis is
+/// never part of the window, exactly like the C++ `offset == 0` adjustment.
+pub fn next_difficulty_for_store(
+    store: &NodeStore,
+    fixed: Option<u64>,
+    hf_version: u8,
+) -> Result<u64, NodeError> {
     if let Some(fixed) = fixed {
         return Ok(fixed);
     }
@@ -174,9 +311,12 @@ pub fn next_difficulty_for_store(store: &NodeStore, fixed: Option<u64>) -> Resul
     if chain_height == 0 {
         return Ok(1);
     }
-    let offset = chain_height
-        .saturating_sub(DIFFICULTY_WINDOW_V2 as u64)
-        .max(1);
+    let count = if hf_version <= 1 {
+        DIFFICULTY_BLOCKS_COUNT
+    } else {
+        DIFFICULTY_BLOCKS_COUNT_V2
+    };
+    let offset = difficulty_window_start(chain_height, count);
     if offset >= chain_height {
         return Ok(1);
     }
@@ -186,11 +326,18 @@ pub fn next_difficulty_for_store(store: &NodeStore, fixed: Option<u64>) -> Resul
         .iter()
         .map(|meta| meta.cumulative_difficulty)
         .collect();
-    Ok(next_difficulty(
-        &timestamps,
-        &cumulative,
-        DIFFICULTY_TARGET_V2,
-    ))
+    Ok(if hf_version <= 1 {
+        next_difficulty_v1(&timestamps, &cumulative, DIFFICULTY_TARGET_V2)
+    } else {
+        next_difficulty(&timestamps, &cumulative, DIFFICULTY_TARGET_V2)
+    })
+}
+
+/// First height of the retarget window for a chain of `chain_height`
+/// blocks: `height - min(height, count)`, moved off genesis.
+#[must_use]
+pub fn difficulty_window_start(chain_height: u64, count: usize) -> u64 {
+    chain_height.saturating_sub(count as u64).max(1)
 }
 
 /// Short term block weight median clamped to the full reward zone.
@@ -313,7 +460,120 @@ mod tests {
     #[test]
     fn store_backed_retarget_honours_fixed_difficulty_and_short_chains() {
         let store = NodeStore::in_memory().unwrap();
-        assert_eq!(next_difficulty_for_store(&store, Some(7)).unwrap(), 7);
-        assert_eq!(next_difficulty_for_store(&store, None).unwrap(), 1);
+        assert_eq!(next_difficulty_for_store(&store, Some(7), 11).unwrap(), 7);
+        assert_eq!(next_difficulty_for_store(&store, None, 11).unwrap(), 1);
+    }
+
+    /// `ZR-06`: the v2 window is `DIFFICULTY_BLOCKS_COUNT_V2 = 70` entries,
+    /// so the LWMA averages `N = 69` solve times. The oldest of 71 blocks
+    /// must not influence the result, and the store backed retarget must
+    /// equal the helper over exactly heights `H - 70 ..= H - 1`.
+    #[test]
+    fn zr_06_store_window_is_seventy_entries_and_sixty_nine_solve_times() {
+        assert_eq!(DIFFICULTY_BLOCKS_COUNT_V2, 70);
+        assert_eq!(
+            difficulty_window_start(200, DIFFICULTY_BLOCKS_COUNT_V2),
+            130
+        );
+        assert_eq!(difficulty_window_start(50, DIFFICULTY_BLOCKS_COUNT_V2), 1);
+        assert_eq!(difficulty_window_start(800, DIFFICULTY_BLOCKS_COUNT), 65);
+
+        // A chain whose solve times alternate, so every weight matters.
+        let store = NodeStore::in_memory().unwrap();
+        let mut timestamp = 1_700_000_000_u64;
+        let mut cumulative = 0_u128;
+        let mut timestamps = Vec::new();
+        let mut cumulatives = Vec::new();
+        for height in 0..100_u64 {
+            timestamp += if height % 3 == 0 { 30 } else { 150 + height };
+            cumulative += u128::from(1_000 + height * 7);
+            let mut record = crate::storage::BlockRecord::new(height, [height as u8; 32]);
+            record.timestamp = timestamp;
+            record.cumulative_difficulty = cumulative;
+            store.commit_block(&record).unwrap();
+            timestamps.push(timestamp);
+            cumulatives.push(cumulative);
+        }
+        let expected = next_difficulty(&timestamps[30..100], &cumulatives[30..100], 120);
+        assert_eq!(
+            next_difficulty_for_store(&store, None, 11).unwrap(),
+            expected
+        );
+        // Using 71 entries (70 solve times) gives a different value, so the
+        // window size is observable.
+        let seventy_one = next_difficulty(&timestamps[29..100], &cumulatives[29..100], 120);
+        assert_ne!(expected, seventy_one);
+        // Hand computed reference: with n = 70 entries the helper uses
+        // N = 69, k = 69 * 70 / 2 = 2415.
+        let n = 69_usize;
+        let k = (n * (n + 1) / 2) as f64;
+        let mut lwma = 0.0_f64;
+        let mut inverse = 0.0_f64;
+        for i in 1..=n {
+            let solve = timestamps[30 + i] as i64 - timestamps[30 + i - 1] as i64;
+            let solve = solve.clamp(-840, 840);
+            lwma += (solve * i as i64) as f64 / k;
+            inverse += 1.0 / (cumulatives[30 + i] - cumulatives[30 + i - 1]) as f64;
+        }
+        let reference = (n as f64 / inverse * 0.998 * 120.0 / lwma) as u64;
+        assert_eq!(expected, reference);
+    }
+
+    /// `ZR-06`: the v1 retarget applies while the next block is version 1,
+    /// with the 735 entry window, the lag cut, and the outlier trim.
+    #[test]
+    fn zr_06_v1_retarget_matches_the_classic_algorithm() {
+        // Fewer than two entries: difficulty one.
+        assert_eq!(next_difficulty_v1(&[5], &[1], 120), 1);
+        // A short window takes no cut: (work * T + span - 1) / span.
+        let timestamps = [0_u64, 60, 120, 180];
+        let cumulative = [10_u128, 20, 30, 40];
+        // Work 30 over a 180 second span at T = 120.
+        assert_eq!(next_difficulty_v1(&timestamps, &cumulative, 120), 20);
+        // Rounding up: work 30 over span 179 at T = 120 is 3600 / 179.
+        let skewed = [0_u64, 60, 120, 179];
+        assert_eq!(
+            next_difficulty_v1(&skewed, &cumulative, 120),
+            3600_u64.div_ceil(179)
+        );
+        // A full 720 entry window trims 60 from each sorted end.
+        let full: Vec<u64> = (0..720_u64).map(|i| i * 120).collect();
+        let work: Vec<u128> = (0..720_u128).map(|i| i * 1_000).collect();
+        // cut_begin = (720 - 600 + 1) / 2 = 60, cut_end = 660.
+        let expected = ((659 - 60) * 1_000 * 120 + (659 - 60) * 120 - 1) / ((659 - 60) * 120);
+        assert_eq!(next_difficulty_v1(&full, &work, 120), expected as u64);
+        // The lag: entries beyond 720 are ignored.
+        let mut lagged = full.clone();
+        lagged.extend((0..15).map(|_| u64::MAX));
+        let mut lagged_work = work.clone();
+        lagged_work.extend((0..15).map(|_| u128::MAX));
+        assert_eq!(
+            next_difficulty_v1(&lagged, &lagged_work, 120),
+            expected as u64
+        );
+
+        // The store gates the algorithm by the next block version.
+        let store = NodeStore::in_memory().unwrap();
+        for height in 0..10_u64 {
+            let mut record = crate::storage::BlockRecord::new(height, [height as u8 + 1; 32]);
+            record.timestamp = 1_000 + height * 60;
+            record.cumulative_difficulty = u128::from(height + 1) * 100;
+            store.commit_block(&record).unwrap();
+        }
+        let metas = store.meta_range(1, 9).unwrap();
+        let ts: Vec<u64> = metas.iter().map(|meta| meta.timestamp).collect();
+        let cd: Vec<u128> = metas
+            .iter()
+            .map(|meta| meta.cumulative_difficulty)
+            .collect();
+        assert_eq!(
+            next_difficulty_for_store(&store, None, 1).unwrap(),
+            next_difficulty_v1(&ts, &cd, 120)
+        );
+        assert_eq!(
+            next_difficulty_for_store(&store, None, 2).unwrap(),
+            next_difficulty(&ts, &cd, 120)
+        );
+        assert_eq!(next_block_version(&store, Network::Mainnet).unwrap(), 1);
     }
 }

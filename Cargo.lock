@@ -1120,11 +1120,13 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio-util",
+ "zephyr-crypto",
  "zephyr-diff-oracle",
  "zephyr-djed",
  "zephyr-http",
  "zephyr-oracle",
  "zephyr-primitives",
+ "zephyr-wallet",
 ]
 
 [[package]]

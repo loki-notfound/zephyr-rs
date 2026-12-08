@@ -687,7 +687,10 @@ fn restricted_rpc_matches_reference_fields_and_values() {
     let info = http_get(address, "/get_info");
     assert_eq!(key_set(&info), expected_keys(GET_INFO_FIELDS));
     assert_eq!(info["status"], "OK");
-    assert_eq!(info["untrusted"], false);
+    // `ZEPH-RS-02` / `ZR-14`: this store's proof of work was never verified
+    // (no RandomX backend), so the node reports the chain as untrusted. The
+    // C++ field is only `false` when the daemon verified its own chain.
+    assert_eq!(info["untrusted"], true);
     assert_eq!(info["height"], chain_height);
     assert_eq!(info["target_height"], 0);
     assert_eq!(info["difficulty"], 1);
@@ -1004,13 +1007,15 @@ fn entry_for(block: &Block, tx_blobs: &[Vec<u8>]) -> BlockCompleteEntry {
 
 #[test]
 fn shadow_sync_commits_blocks_from_a_mock_levin_peer() {
-    let network = Network::Mainnet;
+    // `ZR-25`: a fixed difficulty and a block supplied hard fork version are
+    // only allowed on a network without a static schedule.
+    let network = Network::Fakechain;
     let (genesis, _) = synthetic_block([0_u8; 32], 0, 1_700_000_000, false);
     let genesis_id = genesis.id();
-    let (block_one, one_txs) = synthetic_block(genesis_id, 1, 1_700_000_120, true);
+    // Coinbase only blocks: a transaction must now carry valid RingCT, ring
+    // members, and key images (covered by `tests/audit_08b.rs`).
+    let (block_one, one_txs) = synthetic_block(genesis_id, 1, 1_700_000_120, false);
     let one_id = block_one.id();
-    let one_tx_hash = block_one.tx_hashes[0];
-    let one_tx_blob = one_txs[0].clone();
     let (block_two, two_txs) = synthetic_block(one_id, 2, 1_700_000_240, false);
     let two_id = block_two.id();
     let (block_three, three_txs) = synthetic_block(two_id, 3, 1_700_000_360, false);
@@ -1083,6 +1088,8 @@ fn shadow_sync_commits_blocks_from_a_mock_levin_peer() {
             panic!("expected a pong, got {message:?}");
         };
         assert_eq!(pong.status, "OK");
+        // The pong carries the client's own peer id, never an echo of ours.
+        assert_ne!(pong.peer_id, 0xAABB);
         let message = framing.read(&mut stream).expect("read timed sync response");
         let ZephyrMessage::TimedSyncResponse(sync) = message else {
             panic!("expected a timed sync response, got {message:?}");
@@ -1153,7 +1160,7 @@ fn shadow_sync_commits_blocks_from_a_mock_levin_peer() {
 
     let local = ChainState::from_store(&store).expect("local state");
     assert_eq!(local.height, 1);
-    let mut client = LevinClient::connect(
+    let client = LevinClient::connect(
         &address.to_string(),
         network,
         local,
@@ -1161,6 +1168,11 @@ fn shadow_sync_commits_blocks_from_a_mock_levin_peer() {
     )
     .expect("connect")
     .with_fixed_difficulty(Some(1));
+    // `ZR-14`: with `pow-verify` the backend is installed through the client
+    // and every synced block is checked by it.
+    #[cfg(feature = "pow-verify")]
+    let client = client.with_pow(Arc::new(zephyr_node::FixedDifficultyVerifier));
+    let mut client = client;
     assert_eq!(client.peer().peer_id, 0xAABB);
     assert_eq!(client.peer().payload.current_height, 4);
 
@@ -1177,13 +1189,11 @@ fn shadow_sync_commits_blocks_from_a_mock_levin_peer() {
     assert_eq!(one.difficulty, 1);
     assert_eq!(one.cumulative_difficulty, 2);
     assert_eq!(one.timestamp, 1_700_000_120);
-    assert_eq!(one.tx_hashes.len(), 1);
-    assert_eq!(
-        store
-            .get_transaction(&one_tx_hash)
-            .expect("stored transaction"),
-        one_tx_blob
-    );
+    assert!(one.tx_hashes.is_empty());
+    // Every coinbase output was indexed and the ledger stays complete.
+    assert_eq!(store.output_count().expect("outputs"), 4);
+    assert!(store.ledger_complete().expect("ledger"));
+    assert_eq!(report.pow_checked, cfg!(feature = "pow-verify"));
 
     let pong = client.ping().expect("ping");
     assert_eq!(pong.status, "OK");

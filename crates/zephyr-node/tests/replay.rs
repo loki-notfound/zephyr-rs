@@ -516,6 +516,7 @@ fn captured_blocks_replay_with_transactions_and_reorg() {
             base_reward: ma_by_height.get(&vector.height).map(|header| header.reward),
             block_weight: blob.len() as u64,
             now: None,
+            ledger: None,
         };
         let outcome = validator
             .validate_block(&block, &context)
@@ -1132,6 +1133,7 @@ fn pow_feature_requires_a_backend_and_accepts_fixed_difficulty() {
         base_reward: Some(header.reward),
         block_weight: vector.blob.len() as u64 / 2,
         now: None,
+        ledger: None,
     };
 
     let without = BlockValidator::new(ValidatorConfig::replay(

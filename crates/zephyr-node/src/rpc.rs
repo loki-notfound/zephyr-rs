@@ -143,6 +143,7 @@ pub struct RpcContext<'a> {
     store: &'a NodeStore,
     network: Network,
     fixed_difficulty: Option<u64>,
+    pow_verified: bool,
 }
 
 impl<'a> RpcContext<'a> {
@@ -153,7 +154,18 @@ impl<'a> RpcContext<'a> {
             store,
             network,
             fixed_difficulty: None,
+            pow_verified: false,
         }
+    }
+
+    /// Declare whether the blocks behind this store had their proof of work
+    /// verified. Without it `get_info` reports `untrusted: true`
+    /// (`ZEPH-RS-02` / `ZR-14`): a build without a RandomX backend must never
+    /// claim a trusted chain.
+    #[must_use]
+    pub fn with_pow_verified(mut self, verified: bool) -> Self {
+        self.pow_verified = verified;
+        self
     }
 
     /// Report a fixed difficulty for the next block instead of the LWMA
@@ -231,7 +243,9 @@ impl<'a> RpcContext<'a> {
 
         Ok(json!({
             "status": "OK",
-            "untrusted": false,
+            // Proof of work is not verified without a RandomX backend, so
+            // the chain this node serves is reported as untrusted.
+            "untrusted": !self.pow_verified,
             "credits": 0,
             "top_hash": "",
             "height": chain_height,
@@ -595,9 +609,11 @@ impl<'a> RpcContext<'a> {
 
     /// Difficulty the C++ node would use for the block after the tip.
     fn next_difficulty(&self) -> Result<u128, RpcError> {
+        let version = difficulty::next_block_version(self.store, self.network)?;
         Ok(u128::from(difficulty::next_difficulty_for_store(
             self.store,
             self.fixed_difficulty,
+            version,
         )?))
     }
 
@@ -657,6 +673,7 @@ pub struct RpcServer {
     store: Arc<NodeStore>,
     network: Network,
     fixed_difficulty: Option<u64>,
+    pow_verified: bool,
     shutdown: Arc<AtomicBool>,
 }
 
@@ -677,8 +694,17 @@ impl RpcServer {
             store,
             network,
             fixed_difficulty,
+            pow_verified: false,
             shutdown: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    /// Declare whether synced blocks had their proof of work verified; see
+    /// [`RpcContext::with_pow_verified`].
+    #[must_use]
+    pub fn with_pow_verified(mut self, verified: bool) -> Self {
+        self.pow_verified = verified;
+        self
     }
 
     /// The address the server is bound to.
@@ -696,7 +722,9 @@ impl RpcServer {
     /// A dispatcher borrowing the server's store.
     #[must_use]
     pub fn context(&self) -> RpcContext<'_> {
-        RpcContext::new(&self.store, self.network).with_fixed_difficulty(self.fixed_difficulty)
+        RpcContext::new(&self.store, self.network)
+            .with_fixed_difficulty(self.fixed_difficulty)
+            .with_pow_verified(self.pow_verified)
     }
 
     /// Serve requests on a bounded worker pool until the shutdown flag is
@@ -705,8 +733,11 @@ impl RpcServer {
         let store = Arc::clone(&self.store);
         let network = self.network;
         let fixed_difficulty = self.fixed_difficulty;
+        let pow_verified = self.pow_verified;
         let handler = Arc::new(move |request: &HttpRequest| {
-            let context = RpcContext::new(&store, network).with_fixed_difficulty(fixed_difficulty);
+            let context = RpcContext::new(&store, network)
+                .with_fixed_difficulty(fixed_difficulty)
+                .with_pow_verified(pow_verified);
             let (status, body) = respond(&context, request);
             HttpResponse::json(status, body)
         });

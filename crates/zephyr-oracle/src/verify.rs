@@ -261,33 +261,50 @@ impl<'a> DerReader<'a> {
         Self { data, position: 0 }
     }
 
+    /// Read one tag, length, value triple.
+    ///
+    /// Every offset is formed with checked arithmetic (`ZEPH-RS-17` /
+    /// `ZR-26`): a long form length such as `0x88 ff ff ff ff ff ff ff ff`
+    /// decodes to `usize::MAX`, and `cursor + length` would overflow (a panic
+    /// in debug builds, a wrapped bounds check in release builds) before the
+    /// truncation check could reject it.
     fn read_tlv(&mut self) -> Result<(u8, &'a [u8]), OracleError> {
-        if self.position + 2 > self.data.len() {
+        let header_end = self
+            .position
+            .checked_add(2)
+            .ok_or_else(|| invalid_key("truncated DER element header"))?;
+        if header_end > self.data.len() {
             return Err(invalid_key("truncated DER element header"));
         }
         let tag = self.data[self.position];
-        let mut cursor = self.position + 1;
-        let length_byte = self.data[cursor];
-        cursor += 1;
+        let length_byte = self.data[self.position + 1];
+        let mut cursor = header_end;
         let length = if length_byte & 0x80 == 0 {
             usize::from(length_byte)
         } else {
             let count = usize::from(length_byte & 0x7f);
-            if count == 0 || count > 8 || cursor + count > self.data.len() {
+            let lengths_end = cursor
+                .checked_add(count)
+                .ok_or_else(|| invalid_key("invalid DER length"))?;
+            if count == 0 || count > core::mem::size_of::<usize>() || lengths_end > self.data.len()
+            {
                 return Err(invalid_key("invalid DER length"));
             }
             let mut length = 0_usize;
-            for byte in &self.data[cursor..cursor + count] {
+            for byte in &self.data[cursor..lengths_end] {
                 length = (length << 8) | usize::from(*byte);
             }
-            cursor += count;
+            cursor = lengths_end;
             length
         };
-        if cursor + length > self.data.len() {
+        let end = cursor
+            .checked_add(length)
+            .ok_or_else(|| invalid_key("DER element length overflows"))?;
+        if end > self.data.len() {
             return Err(invalid_key("truncated DER element body"));
         }
-        let content = &self.data[cursor..cursor + length];
-        self.position = cursor + length;
+        let content = &self.data[cursor..end];
+        self.position = end;
         Ok((tag, content))
     }
 
@@ -416,10 +433,26 @@ impl RsaPublicKey {
         Self::from_der(&der)
     }
 
+    /// Verify `signature` over `message`.
+    ///
+    /// Mirrors OpenSSL `rsa_ossl_public_decrypt` (`ZEPH-RS-01` / `ZR-04`):
+    /// the signature must be exactly the modulus length (`RSA_R_WRONG_
+    /// SIGNATURE_LENGTH`) and, read as a big endian integer, strictly less
+    /// than the modulus (`RSA_R_DATA_TOO_LARGE_FOR_MODULUS`). Without the
+    /// range check `s + n` would verify whenever it still fits in 64 bytes,
+    /// so a miner could rewrite an honest oracle signature into a record the
+    /// C++ node rejects.
     fn verify(&self, message: &[u8], signature: &[u8]) -> Result<(), OracleError> {
         let length = self.modulus.bits().div_ceil(8);
+        if signature.len() != length {
+            return Err(OracleError::InvalidSignature);
+        }
+        let value = BigUint::from_be_bytes(signature);
+        if value.cmp(&self.modulus) != Ordering::Less {
+            return Err(OracleError::InvalidSignature);
+        }
         let expected = expected_emsa(message, length).ok_or(OracleError::InvalidSignature)?;
-        let encoded = BigUint::from_be_bytes(signature)
+        let encoded = value
             .modpow(self.exponent, &self.modulus)
             .to_be_bytes_padded(length);
         if encoded == expected {
@@ -588,6 +621,93 @@ T2zWK4n7mICZY3MhS+mFPVXWq1NdpTVZBpcisaBL557eBWBzNMkDT5kCAwEAAQ==\n\
         outer.push(rsa.len() as u8);
         outer.extend_from_slice(&rsa);
         assert!(RsaPublicKey::from_der(&outer).is_err());
+    }
+
+    /// Big endian addition of two equal length byte strings, returning `None`
+    /// when the sum needs an extra byte.
+    fn add_be(left: &[u8], right: &[u8]) -> Option<Vec<u8>> {
+        let mut out = vec![0_u8; left.len()];
+        let mut carry = 0_u16;
+        for index in (0..left.len()).rev() {
+            let sum = u16::from(left[index]) + u16::from(right[index]) + carry;
+            out[index] = sum as u8;
+            carry = sum >> 8;
+        }
+        (carry == 0).then_some(out)
+    }
+
+    /// `ZEPH-RS-01` / `ZR-04`: a captured devnet oracle signature `s` whose
+    /// `s + n` still fits in 64 bytes. `s` verifies; `s + n` maps to the
+    /// same `s^e mod n` but OpenSSL rejects it as too large for the modulus,
+    /// so it must be rejected here too.
+    #[test]
+    fn zeph_rs_01_signature_at_or_above_the_modulus_is_rejected() {
+        // devnet_blocks.json height 632324 (HF11, spot and timestamp only).
+        let message = b"{\"spot\":73755680000,\"timestamp\":1796514288}";
+        let signature = hex_bytes(
+            "2b5d832a7b65593ebf9257c3b0c3005c841b01e4a6607a2578dd9cea35e8c10e\
+             7f1fe3da59f9efaff9f20364ef9d4300150b44ad559a5b21d624bbe7b83e2565",
+        );
+        verify_signature(DEVNET_KEY, message, &signature).unwrap();
+
+        let key = RsaPublicKey::from_pem(DEVNET_KEY).unwrap();
+        let modulus = key.modulus.to_be_bytes_padded(64);
+        let forged = add_be(&signature, &modulus).expect("s + n fits in 64 bytes");
+        // The forgery is the same residue: without the range check it would
+        // pass the EMSA comparison.
+        assert_eq!(
+            BigUint::from_be_bytes(&forged).rem(&key.modulus),
+            BigUint::from_be_bytes(&signature)
+        );
+        assert_eq!(
+            verify_signature(DEVNET_KEY, message, &forged),
+            Err(OracleError::InvalidSignature)
+        );
+        // `n` itself and an all 0xff signature are out of range as well.
+        assert_eq!(
+            key.verify(message, &modulus),
+            Err(OracleError::InvalidSignature)
+        );
+        assert_eq!(
+            key.verify(message, &[0xff; 64]),
+            Err(OracleError::InvalidSignature)
+        );
+        // Wrong lengths are rejected before any arithmetic, also on the
+        // internal entry point.
+        assert_eq!(
+            key.verify(message, &signature[1..]),
+            Err(OracleError::InvalidSignature)
+        );
+        let mut long = vec![0_u8];
+        long.extend_from_slice(&signature);
+        assert_eq!(
+            key.verify(message, &long),
+            Err(OracleError::InvalidSignature)
+        );
+    }
+
+    /// `ZEPH-RS-17` / `ZR-26`: DER lengths that would overflow `usize`
+    /// arithmetic are rejected with an error instead of panicking.
+    #[test]
+    fn zeph_rs_17_der_length_overflow_is_an_error() {
+        // SEQUENCE with an eight byte long form length of usize::MAX.
+        let overflow = [0x30, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff];
+        assert!(RsaPublicKey::from_der(&overflow).is_err());
+        // A length of usize::MAX - 1 also overflows `cursor + length`.
+        let near = [0x30, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe];
+        assert!(RsaPublicKey::from_der(&near).is_err());
+        // More length bytes than a usize holds.
+        let wide = [0x30, 0x89, 1, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(RsaPublicKey::from_der(&wide).is_err());
+        // Truncated headers and bodies.
+        assert!(RsaPublicKey::from_der(&[0x30]).is_err());
+        assert!(RsaPublicKey::from_der(&[0x30, 0x82, 0x01]).is_err());
+        assert!(RsaPublicKey::from_der(&[0x30, 0x05, 0x02]).is_err());
+        // An overflowing length nested inside a valid outer SEQUENCE.
+        let nested = [
+            0x30, 0x0a, 0x02, 0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        ];
+        assert!(RsaPublicKey::from_der(&nested).is_err());
     }
 
     #[test]

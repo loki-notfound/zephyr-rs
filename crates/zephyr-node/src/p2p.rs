@@ -22,10 +22,10 @@
 //! always answers unpruned object requests with the plain blob vector branch
 //! of `block_complete_entry`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use cuprate_epee_encoding::{
@@ -40,12 +40,16 @@ use thiserror::Error;
 use tokio_util::codec::{Decoder, Encoder};
 use zephyr_primitives::{Block, Network, Transaction};
 
-use crate::difficulty::next_difficulty_for_store;
+use crate::difficulty::{
+    next_block_version, next_difficulty_for_store, weight_median, REWARD_BLOCKS_WINDOW,
+};
 use crate::storage::{to_hex, BlockRecord, Hash32, NodeError, NodeStore};
 use crate::validator::{
-    build_reserve_snapshot, BlockValidator, ChainLink, ValidationContext, ValidatorConfig,
-    TIMESTAMP_CHECK_WINDOW,
+    block_reward, build_reserve_snapshot, next_generated_coins, BlockValidator, ChainLink,
+    SharedPowVerifier, ValidationContext, ValidatorConfig, TIMESTAMP_CHECK_WINDOW,
+    UNAUDITABLE_ZEPH_AMOUNT,
 };
+use zephyr_primitives::hardforks::{schedule, HF_VERSION_V11_FORK_HEIGHT};
 
 /// `COMMAND_HANDSHAKE` from `p2p_protocol_defs.h`.
 pub const COMMAND_HANDSHAKE_ID: u32 = 1001;
@@ -148,6 +152,12 @@ pub enum P2pError {
     /// The local store rejected a block.
     #[error("storage error: {0}")]
     Store(#[from] NodeError),
+    /// A peer message did not arrive within the total read deadline.
+    #[error("peer did not deliver a complete message within {0:?}")]
+    Timeout(Duration),
+    /// The configured policy is not allowed on this network.
+    #[error("policy error: {0}")]
+    Policy(&'static str),
 }
 
 fn bucket_body_error(error: cuprate_epee_encoding::Error) -> BucketError {
@@ -748,6 +758,44 @@ pub enum ZephyrMessage {
     },
 }
 
+impl ZephyrMessage {
+    /// A short, bounded description used in errors and logs. A message can
+    /// carry up to 100 MB of blocks, so its `Debug` output must never be
+    /// logged (`ZEPH-RS-22`).
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match self {
+            Self::HandshakeRequest(_) => "handshake request".to_owned(),
+            Self::HandshakeResponse(_) => "handshake response".to_owned(),
+            Self::TimedSyncRequest(_) => "timed sync request".to_owned(),
+            Self::TimedSyncResponse(_) => "timed sync response".to_owned(),
+            Self::PingRequest(_) => "ping request".to_owned(),
+            Self::PingResponse(_) => "ping response".to_owned(),
+            Self::SupportFlagsRequest(_) => "support flags request".to_owned(),
+            Self::SupportFlagsResponse(_) => "support flags response".to_owned(),
+            Self::RequestChain(request) => {
+                format!("chain request with {} ids", request.block_ids.0.len())
+            }
+            Self::ChainResponse(response) => {
+                format!("chain response with {} ids", response.m_block_ids.0.len())
+            }
+            Self::RequestObjects(request) => {
+                format!("object request for {} blocks", request.blocks.0.len())
+            }
+            Self::GetObjectsResponse(response) => {
+                format!("object response with {} blocks", response.blocks.len())
+            }
+            Self::NewBlock(_) => "new block notification".to_owned(),
+            Self::NewTransactions(notification) => {
+                format!("{} new transactions", notification.txs.len())
+            }
+            Self::Unknown { command, body } => {
+                format!("unknown command {command} with {} bytes", body.len())
+            }
+        }
+    }
+}
+
 impl LevinBody for ZephyrMessage {
     type Command = ZephyrCommand;
 
@@ -956,6 +1004,47 @@ impl LevinFraming {
         }
     }
 
+    /// Read one message from `stream` within a total wall-clock deadline.
+    ///
+    /// The socket read timeout only bounds a single `read` call, so a peer
+    /// trickling one byte per timeout could hold a request open forever
+    /// (`ZEPH-RS-22`). The remaining budget is re-applied before every read
+    /// and the call fails with [`P2pError::Timeout`] once it is spent.
+    pub fn read_with_deadline(
+        &mut self,
+        stream: &mut TcpStream,
+        budget: Duration,
+    ) -> Result<ZephyrMessage, P2pError> {
+        let started = Instant::now();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            if let Some(message) = self.decoder.decode(&mut self.read_buffer)? {
+                return Ok(message);
+            }
+            let remaining = budget
+                .checked_sub(started.elapsed())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or(P2pError::Timeout(budget))?;
+            stream.set_read_timeout(Some(remaining))?;
+            let read = match stream.read(&mut chunk) {
+                Ok(read) => read,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(P2pError::Timeout(budget));
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if read == 0 {
+                return Err(P2pError::Closed);
+            }
+            self.read_buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
     /// Write one message to `sink`.
     pub fn write(&mut self, sink: &mut impl Write, message: ZephyrMessage) -> Result<(), P2pError> {
         let bytes = self.encode(message)?;
@@ -1041,6 +1130,11 @@ pub struct SyncReport {
     pub blocks_committed: u64,
     /// New tip after the round.
     pub tip: Option<(u64, Hash32)>,
+    /// Number of local blocks removed by a reorganisation to a heavier chain.
+    pub blocks_popped: u64,
+    /// Whether proof of work was verified for every committed block. False
+    /// in builds without a RandomX backend; callers must surface it.
+    pub pow_checked: bool,
 }
 
 /// A connected Zephyr Levin peer.
@@ -1051,7 +1145,15 @@ pub struct LevinClient {
     peer: PeerInfo,
     local: ChainState,
     fixed_difficulty: Option<u64>,
+    pow: Option<SharedPowVerifier>,
+    local_peer_id: u64,
+    read_deadline: Duration,
 }
+
+/// Total wall-clock budget for one peer message. A full
+/// `NOTIFY_RESPONSE_GET_OBJECTS` is capped at 100 MB, so the budget leaves
+/// room for a slow but honest peer while bounding a Slowloris peer.
+pub const DEFAULT_MESSAGE_DEADLINE: Duration = Duration::from_secs(120);
 
 impl LevinClient {
     /// Connect to `address`, complete the handshake, and return the client.
@@ -1069,6 +1171,7 @@ impl LevinClient {
         stream.set_read_timeout(Some(timeout))?;
         stream.set_write_timeout(Some(timeout))?;
         stream.set_nodelay(true)?;
+        let read_deadline = timeout.max(DEFAULT_MESSAGE_DEADLINE);
         let mut client = Self {
             stream,
             framing: LevinFraming::default(),
@@ -1083,6 +1186,9 @@ impl LevinClient {
             },
             local,
             fixed_difficulty: None,
+            pow: None,
+            local_peer_id: random_peer_id(),
+            read_deadline,
         };
         client.handshake(local)?;
         Ok(client)
@@ -1090,10 +1196,35 @@ impl LevinClient {
 
     /// Use a fixed difficulty instead of the LWMA retarget when committing
     /// synced blocks, mirroring `zephyrd --fixed-difficulty`.
+    ///
+    /// Only test networks may use it (`ZR-25`): [`Self::sync`] refuses to
+    /// run on mainnet with a fixed difficulty.
     #[must_use]
     pub fn with_fixed_difficulty(mut self, difficulty: Option<u64>) -> Self {
         self.fixed_difficulty = difficulty;
         self
+    }
+
+    /// Install the proof of work backend used for every synced block
+    /// (`ZR-14`). With the `pow-verify` feature a client without a backend
+    /// rejects every block instead of skipping the check.
+    #[must_use]
+    pub fn with_pow(mut self, pow: SharedPowVerifier) -> Self {
+        self.pow = Some(pow);
+        self
+    }
+
+    /// Override the total wall-clock budget for one peer message.
+    #[must_use]
+    pub fn with_message_deadline(mut self, deadline: Duration) -> Self {
+        self.read_deadline = deadline;
+        self
+    }
+
+    /// Whether blocks committed by this client have verified proof of work.
+    #[must_use]
+    pub fn verifies_pow(&self) -> bool {
+        cfg!(feature = "pow-verify") && self.pow.is_some()
     }
 
     /// The peer information learned during the handshake.
@@ -1115,7 +1246,7 @@ impl LevinClient {
 
     fn handshake(&mut self, local: ChainState) -> Result<(), P2pError> {
         let request = HandshakeRequest {
-            node_data: BasicNodeData::local(self.network, random_peer_id()),
+            node_data: BasicNodeData::local(self.network, self.local_peer_id),
             payload_data: local.payload(),
         };
         self.send(ZephyrMessage::HandshakeRequest(request))?;
@@ -1134,7 +1265,7 @@ impl LevinClient {
                 };
                 Ok(())
             }
-            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+            other => Err(P2pError::UnexpectedMessage(other.describe())),
         }
     }
 
@@ -1149,7 +1280,7 @@ impl LevinClient {
                 self.peer.payload = response.payload_data.clone();
                 Ok(response.payload_data)
             }
-            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+            other => Err(P2pError::UnexpectedMessage(other.describe())),
         }
     }
 
@@ -1158,7 +1289,7 @@ impl LevinClient {
         self.send(ZephyrMessage::PingRequest(PingRequest))?;
         match self.next_message()? {
             ZephyrMessage::PingResponse(response) => Ok(response),
-            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+            other => Err(P2pError::UnexpectedMessage(other.describe())),
         }
     }
 
@@ -1174,7 +1305,7 @@ impl LevinClient {
         self.send(ZephyrMessage::RequestChain(request))?;
         match self.next_message()? {
             ZephyrMessage::ChainResponse(response) => Ok(response),
-            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+            other => Err(P2pError::UnexpectedMessage(other.describe())),
         }
     }
 
@@ -1187,7 +1318,7 @@ impl LevinClient {
         self.send(ZephyrMessage::RequestObjects(request))?;
         match self.next_message()? {
             ZephyrMessage::GetObjectsResponse(response) => Ok(response),
-            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+            other => Err(P2pError::UnexpectedMessage(other.describe())),
         }
     }
 
@@ -1195,26 +1326,46 @@ impl LevinClient {
     ///
     /// Each round asks for the sparse chain history, then downloads the
     /// missing blocks in chunks of [`BLOCKS_PER_CHUNK`] and commits each block
-    /// once its id, parent link, transaction blobs, and coinbase position check
-    /// out. Rounds repeat until the local chain reaches the peer height seen at
-    /// the handshake or `max_blocks` blocks have been committed.
+    /// once it passes the full production validator
+    /// ([`ValidatorConfig::for_network`]). Rounds repeat until the local
+    /// chain reaches the peer chain or `max_blocks` blocks have been
+    /// committed.
     ///
-    /// The client extends the local chain and does not reorganise it. A peer
-    /// whose common ancestor is not on the local chain makes the round fail
-    /// with [`P2pError::InvalidChain`] instead of overwriting stored blocks.
+    /// When the peer's common ancestor is below the local tip and the peer
+    /// advertises more cumulative difficulty, the client reorganises the way
+    /// `Blockchain::switch_to_alternative_blockchain` does (`ZR-13` /
+    /// `ZEPH-RS-12`): it downloads the alternative blocks, pops the local
+    /// blocks above the ancestor, validates and commits the alternative
+    /// chain, and keeps it only if it really carries more cumulative
+    /// difficulty. Any failure pops the alternative blocks again and restores
+    /// the original chain, so a lying peer can never leave the store on a
+    /// worse or invalid chain.
     pub fn sync(&mut self, store: &NodeStore, max_blocks: usize) -> Result<SyncReport, P2pError> {
+        if self.fixed_difficulty.is_some() && self.network == Network::Mainnet {
+            return Err(P2pError::Policy(
+                "a fixed difficulty is only allowed on test networks",
+            ));
+        }
+        if store.tip()?.is_none() {
+            store.seed_genesis(self.network)?;
+        }
         let peer_height = self.peer.payload.current_height;
+        let peer_difficulty = self.peer.payload.wide_difficulty();
         let local = ChainState::from_store(store)?;
         let mut report = SyncReport {
             peer_height,
             start_height: local.height.saturating_sub(1),
             blocks_committed: 0,
             tip: store.tip()?,
+            blocks_popped: 0,
+            pow_checked: self.verifies_pow(),
         };
         let mut remaining = max_blocks;
         loop {
             let local = ChainState::from_store(store)?;
-            if local.height >= peer_height || remaining == 0 {
+            let behind =
+                local.height < peer_height || peer_difficulty > local.cumulative_difficulty;
+            if !behind || remaining == 0 {
                 break;
             }
             let history = store.short_chain_history()?;
@@ -1239,38 +1390,122 @@ impl LevinClient {
             if wanted.is_empty() {
                 break;
             }
-            for chunk in wanted.chunks(BLOCKS_PER_CHUNK) {
-                let response = self.request_objects(chunk.to_vec())?;
-                if response.blocks.len() > chunk.len() {
-                    return Err(P2pError::InvalidChain(format!(
-                        "peer returned {} blocks for {} requested ids",
-                        response.blocks.len(),
-                        chunk.len()
-                    )));
+            let tip_height = local.height.saturating_sub(1);
+            let committed = if ancestor_height < tip_height {
+                if chain.wide_difficulty() <= local.cumulative_difficulty {
+                    // A lighter or equal fork: nothing to adopt.
+                    break;
                 }
-                if !response.missed_ids.0.is_empty() {
-                    return Err(P2pError::InvalidChain(format!(
-                        "peer missed {} requested blocks",
-                        response.missed_ids.0.len()
-                    )));
+                let (popped, committed) =
+                    self.reorganize(store, ancestor_height, &wanted, local.cumulative_difficulty)?;
+                report.blocks_popped += popped;
+                committed
+            } else {
+                let mut committed = 0_u64;
+                for chunk in wanted.chunks(BLOCKS_PER_CHUNK) {
+                    for (expected, entry) in self.fetch_blocks(chunk)? {
+                        self.commit_entry(store, expected, entry)?;
+                        committed += 1;
+                    }
                 }
-                let mut entries = response.blocks.into_iter();
-                for expected in chunk {
-                    let entry = entries.next().ok_or_else(|| {
-                        P2pError::InvalidChain(format!(
-                            "peer returned fewer blocks than requested for {}",
-                            to_hex(expected)
-                        ))
-                    })?;
-                    self.commit_entry(store, *expected, entry)?;
-                    report.blocks_committed += 1;
-                    remaining -= 1;
-                }
+                committed
+            };
+            report.blocks_committed += committed;
+            remaining = remaining.saturating_sub(committed as usize);
+            if committed == 0 {
+                break;
             }
         }
         report.tip = store.tip()?;
         self.local = ChainState::from_store(store)?;
         Ok(report)
+    }
+
+    /// Download `ids` with one `NOTIFY_REQUEST_GET_OBJECTS` round and pair
+    /// every returned entry with the id it must hash to.
+    fn fetch_blocks(
+        &mut self,
+        ids: &[Hash32],
+    ) -> Result<Vec<(Hash32, BlockCompleteEntry)>, P2pError> {
+        let response = self.request_objects(ids.to_vec())?;
+        if response.blocks.len() > ids.len() {
+            return Err(P2pError::InvalidChain(format!(
+                "peer returned {} blocks for {} requested ids",
+                response.blocks.len(),
+                ids.len()
+            )));
+        }
+        if !response.missed_ids.0.is_empty() {
+            return Err(P2pError::InvalidChain(format!(
+                "peer missed {} requested blocks",
+                response.missed_ids.0.len()
+            )));
+        }
+        if response.blocks.len() != ids.len() {
+            return Err(P2pError::InvalidChain(format!(
+                "peer returned fewer blocks than requested ({} of {})",
+                response.blocks.len(),
+                ids.len()
+            )));
+        }
+        Ok(ids.iter().copied().zip(response.blocks).collect())
+    }
+
+    /// Switch to the alternative chain after `ancestor_height`.
+    ///
+    /// Returns the number of popped and committed blocks. On any failure the
+    /// store is restored to the original chain before the error is returned.
+    fn reorganize(
+        &mut self,
+        store: &NodeStore,
+        ancestor_height: u64,
+        wanted: &[Hash32],
+        local_difficulty: u128,
+    ) -> Result<(u64, u64), P2pError> {
+        // Download the whole alternative chain before touching the store.
+        let mut alternative = Vec::with_capacity(wanted.len());
+        for chunk in wanted.chunks(BLOCKS_PER_CHUNK) {
+            alternative.extend(self.fetch_blocks(chunk)?);
+        }
+        let tip_height = store.tip()?.map_or(0, |(height, _)| height);
+        let mut saved = Vec::new();
+        for height in ancestor_height + 1..=tip_height {
+            saved.push(
+                store
+                    .block_record(height)?
+                    .ok_or_else(|| NodeError::NotFound(format!("block {height}")))?,
+            );
+        }
+        let popped = store.pop_blocks(ancestor_height)?.len() as u64;
+
+        let mut committed = 0_u64;
+        let mut failure = None;
+        for (expected, entry) in alternative {
+            match self.commit_entry(store, expected, entry) {
+                Ok(()) => committed += 1,
+                Err(error) => {
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+        if failure.is_none() {
+            let new_difficulty = ChainState::from_store(store)?.cumulative_difficulty;
+            if new_difficulty <= local_difficulty {
+                failure = Some(P2pError::InvalidChain(format!(
+                    "alternative chain carries {new_difficulty} cumulative difficulty, \
+                     not more than the local {local_difficulty}"
+                )));
+            }
+        }
+        if let Some(error) = failure {
+            store.pop_blocks(ancestor_height)?;
+            for record in &saved {
+                store.commit_block(record)?;
+            }
+            return Err(error);
+        }
+        Ok((popped, committed))
     }
 
     fn commit_entry(
@@ -1296,66 +1531,60 @@ impl LevinClient {
         };
         let parent_hash = parent.map_or([0_u8; 32], |parent| parent.hash);
         let height = parent.map_or(1, |parent| parent.height.saturating_add(1));
+        let invalid = |reason: String| P2pError::InvalidBlock { height, reason };
         let block =
             Block::from_bytes(&entry.block).map_err(|error| P2pError::Epee(error.to_string()))?;
         let id = block.id();
         if id != expected {
-            return Err(P2pError::InvalidBlock {
-                height,
-                reason: format!(
-                    "block id {} does not match requested {}",
-                    to_hex(&id),
-                    to_hex(&expected)
-                ),
-            });
+            return Err(invalid(format!(
+                "block id {} does not match requested {}",
+                to_hex(&id),
+                to_hex(&expected)
+            )));
         }
         if block.header.prev_id != parent_hash {
-            return Err(P2pError::InvalidBlock {
-                height,
-                reason: "previous id does not match the local tip".to_owned(),
-            });
+            return Err(invalid(
+                "previous id does not match the local tip".to_owned(),
+            ));
         }
         if entry.txs.len() != block.tx_hashes.len() {
-            return Err(P2pError::InvalidBlock {
-                height,
-                reason: format!(
-                    "block carries {} transactions, expected {}",
-                    entry.txs.len(),
-                    block.tx_hashes.len()
-                ),
-            });
+            return Err(invalid(format!(
+                "block carries {} transactions, expected {}",
+                entry.txs.len(),
+                block.tx_hashes.len()
+            )));
         }
         let mut transactions = Vec::with_capacity(entry.txs.len());
         let mut transaction_map = HashMap::with_capacity(entry.txs.len());
         let mut referenced_pricing = HashMap::new();
+        let mut block_weight = block.miner_tx.to_bytes().len() as u64;
         for (blob, hash) in entry.txs.iter().zip(block.tx_hashes.iter()) {
             let transaction =
                 Transaction::from_bytes(blob).map_err(|error| P2pError::Epee(error.to_string()))?;
             if transaction.hash() != *hash {
-                return Err(P2pError::InvalidBlock {
-                    height,
-                    reason: format!("transaction {} does not hash to its id", to_hex(hash)),
-                });
+                return Err(invalid(format!(
+                    "transaction {} does not hash to its id",
+                    to_hex(hash)
+                )));
             }
-            if transaction.prefix.amount_burnt > 0 && transaction.prefix.amount_minted > 0 {
-                if let Some(pricing_record) =
-                    store.pricing_record(transaction.prefix.pricing_record_height)?
-                {
-                    referenced_pricing
-                        .insert(transaction.prefix.pricing_record_height, pricing_record);
+            // `ZEPH-RS-03`: the referenced record is resolved for every
+            // transaction that names one or moves between assets, never only
+            // for `is_conversion()` (which needs both amounts non-zero).
+            let reference = transaction.prefix.pricing_record_height;
+            if (reference != 0 || moves_between_assets(&transaction))
+                && !referenced_pricing.contains_key(&reference)
+            {
+                if let Some(pricing_record) = store.pricing_record(reference)? {
+                    referenced_pricing.insert(reference, pricing_record);
                 }
             }
+            block_weight = block_weight.saturating_add(blob.len() as u64);
             transaction_map.insert(*hash, transaction);
             transactions.push((*hash, blob.to_vec()));
         }
 
-        let difficulty = next_difficulty_for_store(store, self.fixed_difficulty)?;
-        let reward = coinbase_reward(&block);
-        let block_weight = if entry.block_weight == 0 {
-            entry.block.len() as u64
-        } else {
-            entry.block_weight
-        };
+        let next_version = next_block_version(store, self.network)?;
+        let difficulty = next_difficulty_for_store(store, self.fixed_difficulty, next_version)?;
         let recent_timestamps = store.recent_timestamps(TIMESTAMP_CHECK_WINDOW)?;
         let pricing_history = store.pricing_history(900)?;
         let parent_reserve = match parent {
@@ -1363,13 +1592,28 @@ impl LevinClient {
             None => None,
         };
         let supply = parent_reserve.as_ref().map(|snapshot| snapshot.supply);
+        // `get_block_reward` from the emission curve; the coinbase output sum
+        // mixes miner reward, fees, and yield outputs and is not the base
+        // reward (`ZEPH-RS-11`).
+        let weights = store.recent_weights(REWARD_BLOCKS_WINDOW)?;
+        let base_reward = match &parent_reserve {
+            Some(snapshot) => Some(
+                block_reward(
+                    weight_median(&weights),
+                    block_weight,
+                    snapshot.already_generated_coins,
+                )
+                .ok_or_else(|| invalid("block weight exceeds the reward limit".to_owned()))?,
+            ),
+            None => None,
+        };
+
         let mut config = ValidatorConfig::for_network(self.network);
         config.fixed_difficulty = Some(difficulty);
-        config.require_contiguous = parent.is_some();
-        if self.fixed_difficulty.is_some() {
-            // Regtest and devnet select their hard fork schedule at runtime.
+        if schedule(self.network).forks.is_empty() {
+            // Only a network without a static schedule (fakechain) takes its
+            // hard fork version from the block itself (`ZR-25`).
             config.hf_override = Some(block.header.major_version);
-            config.allow_empty_pricing_record = true;
         }
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1382,16 +1626,18 @@ impl LevinClient {
             referenced_pricing: &referenced_pricing,
             supply: supply.as_ref(),
             transactions: &transaction_map,
-            base_reward: Some(reward),
+            base_reward,
             block_weight,
             now: Some(now),
+            ledger: Some(store),
         };
-        let validated = BlockValidator::new(config)
+        let mut validator = BlockValidator::new(config);
+        if let Some(pow) = &self.pow {
+            validator = validator.with_shared_pow(SharedPowVerifier::clone(pow));
+        }
+        let validated = validator
             .validate_block(&block, &context)
-            .map_err(|error| P2pError::InvalidBlock {
-                height,
-                reason: error.to_string(),
-            })?;
+            .map_err(|error| invalid(error.to_string()))?;
 
         let mut record = BlockRecord::new(height, id);
         record.prev_hash = block.header.prev_id;
@@ -1403,18 +1649,32 @@ impl LevinClient {
         record.nonce = block.header.nonce;
         record.difficulty = validated.difficulty;
         record.cumulative_difficulty = validated.cumulative_difficulty;
-        record.reward = reward;
+        record.reward = coinbase_reward(&block);
         record.block_weight = block_weight;
         record.pricing_record = Some(block.header.pricing_record.clone());
         record.tx_hashes = block.tx_hashes.clone();
         record.transactions = transactions;
-        record.reserve = validated.reserve_state.as_ref().map(|supply| {
-            let already_generated_coins = parent_reserve
-                .as_ref()
-                .map_or(0, |snapshot| snapshot.already_generated_coins)
-                .saturating_add(reward);
-            build_reserve_snapshot(height, supply, already_generated_coins, height)
-        });
+        record.reserve = match (
+            validated.reserve_state.as_ref(),
+            &parent_reserve,
+            base_reward,
+        ) {
+            (Some(supply), Some(parent), Some(base_reward)) => {
+                let mut generated = base_reward;
+                if height == HF_VERSION_V11_FORK_HEIGHT {
+                    generated = generated.saturating_add(UNAUDITABLE_ZEPH_AMOUNT);
+                }
+                let already_generated_coins =
+                    next_generated_coins(parent.already_generated_coins, generated);
+                Some(build_reserve_snapshot(
+                    height,
+                    supply,
+                    already_generated_coins,
+                    height,
+                ))
+            }
+            _ => None,
+        };
         store.commit_block(&record)?;
         Ok(())
     }
@@ -1431,9 +1691,11 @@ impl LevinClient {
         for _ in 0..64 {
             match self.recv()? {
                 ZephyrMessage::PingRequest(_) => {
+                    // `COMMAND_PING` answers with the responder's own peer id;
+                    // echoing the remote id trips its self connection check.
                     let response = PingResponse {
                         status: "OK".to_owned(),
-                        peer_id: self.peer.peer_id,
+                        peer_id: self.local_peer_id,
                     };
                     self.send(ZephyrMessage::PingResponse(response))?;
                 }
@@ -1464,8 +1726,28 @@ impl LevinClient {
     }
 
     fn recv(&mut self) -> Result<ZephyrMessage, P2pError> {
-        self.framing.read(&mut self.stream)
+        let deadline = self.read_deadline;
+        self.framing.read_with_deadline(&mut self.stream, deadline)
     }
+}
+
+/// Whether a transaction's outputs carry an asset tag other than its input
+/// tag, the `source != dest` test of `get_tx_asset_types`.
+fn moves_between_assets(tx: &Transaction) -> bool {
+    let sources: BTreeSet<&[u8]> = tx
+        .prefix
+        .vin
+        .iter()
+        .filter_map(|input| match input {
+            zephyr_primitives::TxIn::Key { asset_type, .. } => Some(asset_type.as_slice()),
+            _ => None,
+        })
+        .collect();
+    tx.prefix
+        .vout
+        .iter()
+        .filter_map(|output| output.target.asset_type())
+        .any(|tag| !sources.contains(tag))
 }
 
 /// Number of block ids requested per object round, matching
@@ -1571,6 +1853,7 @@ fn random_peer_id() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zephyr_primitives::{TxOut, TxOutTarget};
 
     #[test]
     fn command_round_trip() {
@@ -1726,6 +2009,47 @@ mod tests {
     }
 
     /// 05c item 8: `reward` is the C++ `get_block_reward` sum, which wraps.
+    /// `ZEPH-RS-03`: the referenced pricing record is loaded for every
+    /// transaction whose outputs leave the input asset, whatever its burnt
+    /// and minted amounts say.
+    #[test]
+    fn zeph_rs_03_two_asset_transactions_are_detected_by_tags() {
+        let output = |asset: &[u8]| TxOut {
+            amount: 0,
+            target: TxOutTarget::TaggedKey {
+                key: [9; 32],
+                asset_type: asset.to_vec(),
+                view_tag: 0,
+            },
+        };
+        let mut tx = Transaction {
+            prefix: zephyr_primitives::TransactionPrefix {
+                version: 2,
+                unlock_time: 0,
+                vin: vec![zephyr_primitives::TxIn::Key {
+                    amount: 0,
+                    asset_type: b"ZPH".to_vec(),
+                    key_offsets: vec![1],
+                    k_image: [1; 32],
+                }],
+                vout: vec![output(b"ZPH"), output(b"ZPH")],
+                extra: Vec::new(),
+                pricing_record_height: 0,
+                amount_burnt: 0,
+                amount_minted: 0,
+            },
+            signatures: Vec::new(),
+            rct_base: vec![6],
+            rct_prunable: Vec::new(),
+        };
+        assert!(!moves_between_assets(&tx));
+        tx.prefix.vout[1] = output(b"ZSD");
+        // `amount_burnt == 0` makes `is_conversion()` false, but the tags
+        // still move between assets.
+        assert!(!tx.is_conversion());
+        assert!(moves_between_assets(&tx));
+    }
+
     #[test]
     fn coinbase_reward_wraps_like_get_block_reward() {
         assert_eq!(wrapping_amount_sum([u64::MAX, 5]), 4);

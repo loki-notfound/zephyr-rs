@@ -7,6 +7,22 @@
 //! so a crash can never leave a half inserted block, and a reorg rollback is a
 //! single atomic transaction of deletes plus a tip update.
 //!
+//! Next to the block data the store keeps the two consensus ledgers the C++
+//! `BlockchainLMDB` keeps (`ZEPH-RS-02` / `ZR-02`):
+//!
+//! - the RingCT output index, one global list of amount zero outputs in
+//!   commit order (coinbase outputs first with `zeroCommit(amount)`, then the
+//!   `outPk` commitments of every transaction), exactly the list
+//!   `get_output_key(0, absolute_offsets)` reads when ring members are
+//!   resolved, and
+//! - the spent key image set, which `add_spent_key` fills and which makes a
+//!   second spend of the same key image a hard error at commit time.
+//!
+//! Both are written in the block's write transaction and removed again by
+//! [`NodeStore::pop_blocks`]. The store also records whether its output index
+//! is complete from genesis, so the validator knows when ring members can be
+//! resolved and when they cannot.
+//!
 //! The crate is pure Rust and forbids `unsafe`. `redb` is an embedded
 //! copy-on-write database, which gives the ACID guarantees without a C
 //! dependency.
@@ -19,7 +35,7 @@ use thiserror::Error;
 use zephyr_djed::CirculatingSupply;
 use zephyr_oracle::PricingRecord;
 use zephyr_primitives::hardforks::HF_VERSION_PR_UPDATE;
-use zephyr_primitives::Network;
+use zephyr_primitives::{Block, Network, Transaction, TxIn, TxOutTarget};
 
 /// A raw 32 byte block or transaction hash.
 pub type Hash32 = [u8; 32];
@@ -51,12 +67,18 @@ const TRANSACTIONS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("transa
 const TX_HEIGHTS: TableDefinition<&[u8], u64> = TableDefinition::new("tx_heights");
 /// Small metadata values keyed by name.
 const META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
+/// RingCT (amount zero) outputs keyed by their global index.
+const OUTPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("rct_outputs");
+/// Spent key images keyed by the raw 32 byte image, valued by the height of
+/// the spending block.
+const SPENT_KEY_IMAGES: TableDefinition<&[u8], u64> = TableDefinition::new("spent_key_images");
 
 const META_NETWORK: &str = "network";
 const META_TIP_HEIGHT: &str = "tip_height";
 const META_TIP_HASH: &str = "tip_hash";
 const META_RESERVE_INFO: &str = "reserve_info";
 const META_TX_COUNT: &str = "tx_count";
+const META_LEDGER_COMPLETE: &str = "ledger_complete";
 
 /// Errors returned by the node storage and RPC layer.
 #[derive(Debug, Error)]
@@ -85,6 +107,14 @@ pub enum NodeError {
     /// The chain link does not match the current tip.
     #[error("chain link error: {0}")]
     ChainLink(String),
+    /// A key image is already spent, the `KEY_IMAGE_EXISTS` error of
+    /// `BlockchainLMDB::add_spent_key`.
+    #[error("key image {0} is already spent")]
+    KeyImageSpent(String),
+    /// A transaction hash is already stored, the `TX_EXISTS` error of
+    /// `BlockchainLMDB::add_transaction_data`.
+    #[error("transaction {0} is already stored")]
+    DuplicateTransaction(String),
 }
 
 fn storage(error: impl Into<redb::Error>) -> NodeError {
@@ -118,6 +148,178 @@ pub struct HeightMeta {
     pub block_weight: u64,
     /// Non-coinbase transaction ids in block order.
     pub tx_hashes: Vec<Hash32>,
+    /// Global index of the first RingCT output this block added.
+    #[serde(default)]
+    pub first_output: u64,
+    /// Number of RingCT outputs this block added.
+    #[serde(default)]
+    pub output_count: u64,
+    /// Key images this block spent.
+    #[serde(default)]
+    pub key_images: Vec<Hash32>,
+}
+
+/// One entry of the RingCT output index, the `output_data_t` the C++ node
+/// hands to `check_tx_input`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutputEntry {
+    /// One-time output public key.
+    pub key: Hash32,
+    /// Pedersen commitment: `outPk[i]` for RingCT transactions and
+    /// `zeroCommit(amount)` for coinbase outputs.
+    pub commitment: Hash32,
+    /// Unlock time of the transaction that created the output.
+    pub unlock_time: u64,
+    /// Height of the block that created the output.
+    pub height: u64,
+    /// Raw asset tag of the output.
+    pub asset_type: Vec<u8>,
+}
+
+impl OutputEntry {
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(81 + self.asset_type.len());
+        out.extend_from_slice(&self.key);
+        out.extend_from_slice(&self.commitment);
+        out.extend_from_slice(&self.unlock_time.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.push(u8::try_from(self.asset_type.len()).unwrap_or(u8::MAX));
+        let length = self.asset_type.len().min(usize::from(u8::MAX));
+        out.extend_from_slice(&self.asset_type[..length]);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, NodeError> {
+        let corrupt = || NodeError::BadRequest("corrupt output index entry".to_owned());
+        if bytes.len() < 81 {
+            return Err(corrupt());
+        }
+        let length = usize::from(bytes[80]);
+        if bytes.len() != 81 + length {
+            return Err(corrupt());
+        }
+        let array = |range: std::ops::Range<usize>| -> Result<Hash32, NodeError> {
+            bytes[range].try_into().map_err(|_| corrupt())
+        };
+        let word = |range: std::ops::Range<usize>| -> Result<u64, NodeError> {
+            Ok(u64::from_le_bytes(
+                bytes[range].try_into().map_err(|_| corrupt())?,
+            ))
+        };
+        Ok(Self {
+            key: array(0..32)?,
+            commitment: array(32..64)?,
+            unlock_time: word(64..72)?,
+            height: word(72..80)?,
+            asset_type: bytes[81..].to_vec(),
+        })
+    }
+}
+
+/// The ledger rows one block adds: its RingCT outputs in global order and the
+/// key images it spends.
+struct LedgerRows {
+    outputs: Vec<OutputEntry>,
+    key_images: Vec<Hash32>,
+    /// False when an output could not be indexed (no block blob, or a blob
+    /// that does not decode), which leaves a gap in the output index.
+    complete: bool,
+}
+
+/// Derive the ledger rows of a record the way `BlockchainDB::add_block` and
+/// `add_transaction` do.
+fn ledger_rows(record: &BlockRecord) -> LedgerRows {
+    let mut rows = LedgerRows {
+        outputs: Vec::new(),
+        key_images: Vec::new(),
+        complete: true,
+    };
+    let mut transactions = Vec::with_capacity(record.transactions.len());
+    for (_, blob) in &record.transactions {
+        match Transaction::from_bytes(blob) {
+            Ok(tx) => transactions.push(Some(tx)),
+            Err(_) => {
+                rows.complete = false;
+                transactions.push(None);
+            }
+        }
+    }
+    for tx in transactions.iter().flatten() {
+        for input in &tx.prefix.vin {
+            if let TxIn::Key { k_image, .. } = input {
+                rows.key_images.push(*k_image);
+            }
+        }
+    }
+
+    let Some(block) = record
+        .block_blob
+        .as_deref()
+        .and_then(|blob| Block::from_bytes(blob).ok())
+    else {
+        rows.complete = false;
+        return rows;
+    };
+    // `miner v2 txes have their coinbase output in one single out to save
+    // space, and we store them as rct outputs with an identity mask`.
+    if block.miner_tx.prefix.version >= 2 {
+        for output in &block.miner_tx.prefix.vout {
+            let Some((key, asset_type)) = output_key_and_asset(&output.target) else {
+                rows.complete = false;
+                continue;
+            };
+            rows.outputs.push(OutputEntry {
+                key,
+                commitment: zephyr_crypto::pedersen::zero_commitment(output.amount).0,
+                unlock_time: block.miner_tx.prefix.unlock_time,
+                height: record.height,
+                asset_type,
+            });
+        }
+    }
+    for tx in &transactions {
+        let Some(tx) = tx else {
+            continue;
+        };
+        if tx.prefix.version < 2 {
+            continue;
+        }
+        let Ok(rct) = tx.rct() else {
+            rows.complete = false;
+            continue;
+        };
+        for (index, output) in tx.prefix.vout.iter().enumerate() {
+            if output.amount != 0 {
+                // Stored under its cleartext amount by C++, never in the
+                // amount zero RingCT list.
+                continue;
+            }
+            let (Some((key, asset_type)), Some(commitment)) = (
+                output_key_and_asset(&output.target),
+                rct.base.out_pk.get(index),
+            ) else {
+                rows.complete = false;
+                continue;
+            };
+            rows.outputs.push(OutputEntry {
+                key,
+                commitment: *commitment,
+                unlock_time: tx.prefix.unlock_time,
+                height: record.height,
+                asset_type,
+            });
+        }
+    }
+    rows
+}
+
+fn output_key_and_asset(target: &TxOutTarget) -> Option<(Hash32, Vec<u8>)> {
+    match target {
+        TxOutTarget::TaggedKey {
+            key, asset_type, ..
+        } => Some((*key, asset_type.clone())),
+        _ => None,
+    }
 }
 
 /// A Djed reserve state recorded after a block.
@@ -220,6 +422,9 @@ impl BlockRecord {
             reward: self.reward,
             block_weight: self.block_weight,
             tx_hashes: self.tx_hashes.clone(),
+            first_output: 0,
+            output_count: 0,
+            key_images: Vec::new(),
         }
     }
 }
@@ -282,6 +487,8 @@ impl NodeStore {
             write.open_table(TRANSACTIONS).map_err(storage)?;
             write.open_table(TX_HEIGHTS).map_err(storage)?;
             write.open_table(META).map_err(storage)?;
+            write.open_table(OUTPUTS).map_err(storage)?;
+            write.open_table(SPENT_KEY_IMAGES).map_err(storage)?;
         }
         write.commit().map_err(storage)?;
         Ok(())
@@ -345,7 +552,18 @@ impl NodeStore {
     /// `record.advance_tip` is true the tip metadata is updated in the same
     /// transaction, so an observer can never see a block without its tip or a
     /// tip without its block.
+    ///
+    /// The RingCT outputs and spent key images of the block are indexed in
+    /// the same transaction. A key image that is already spent or a
+    /// transaction hash that is already stored aborts the whole commit, the
+    /// `KEY_IMAGE_EXISTS` and `TX_EXISTS` failures of the C++ LMDB layer, so
+    /// a duplicate can never silently overwrite an earlier transaction
+    /// (`ZR-02`). The cached `get_reserve_info` override is dropped because
+    /// the tip it described is gone (`ZEPH-RS-25`).
     pub fn commit_block(&self, record: &BlockRecord) -> Result<(), NodeError> {
+        let rows = ledger_rows(record);
+        let previous_tip = self.tip()?;
+        let previous_complete = self.ledger_complete()?;
         let write = self.database.begin_write().map_err(storage)?;
         {
             let meta_table = write.open_table(HEIGHT_META).map_err(storage)?;
@@ -353,6 +571,42 @@ impl NodeStore {
                 return Err(NodeError::DuplicateBlock(record.height));
             }
             drop(meta_table);
+
+            {
+                let txs = write.open_table(TRANSACTIONS).map_err(storage)?;
+                for (hash, _) in &record.transactions {
+                    if txs.get(hash.as_slice()).map_err(storage)?.is_some() {
+                        return Err(NodeError::DuplicateTransaction(to_hex(hash)));
+                    }
+                }
+            }
+            {
+                let mut spent = write.open_table(SPENT_KEY_IMAGES).map_err(storage)?;
+                for key_image in &rows.key_images {
+                    if spent.get(key_image.as_slice()).map_err(storage)?.is_some() {
+                        return Err(NodeError::KeyImageSpent(to_hex(key_image)));
+                    }
+                    spent
+                        .insert(key_image.as_slice(), record.height)
+                        .map_err(storage)?;
+                }
+            }
+            let first_output = {
+                let mut outputs = write.open_table(OUTPUTS).map_err(storage)?;
+                let next = {
+                    let mut range = outputs.range(0_u64..).map_err(storage)?;
+                    match range.next_back() {
+                        Some(entry) => entry.map_err(storage)?.0.value() + 1,
+                        None => 0,
+                    }
+                };
+                for (offset, output) in rows.outputs.iter().enumerate() {
+                    outputs
+                        .insert(next + offset as u64, output.encode().as_slice())
+                        .map_err(storage)?;
+                }
+                next
+            };
 
             let mut headers = write.open_table(HEADERS).map_err(storage)?;
             headers
@@ -392,7 +646,11 @@ impl NodeStore {
                     .map_err(storage)?;
             }
 
-            let meta_json = serde_json::to_vec(&record.meta())?;
+            let mut meta = record.meta();
+            meta.first_output = first_output;
+            meta.output_count = rows.outputs.len() as u64;
+            meta.key_images = rows.key_images.clone();
+            let meta_json = serde_json::to_vec(&meta)?;
             let mut table = write.open_table(HEIGHT_META).map_err(storage)?;
             table
                 .insert(record.height, meta_json.as_slice())
@@ -435,6 +693,20 @@ impl NodeStore {
                         .insert(hash.as_slice(), record.height)
                         .map_err(storage)?;
                 }
+            }
+
+            {
+                let mut meta = write.open_table(META).map_err(storage)?;
+                let _ = meta.remove(META_RESERVE_INFO).map_err(storage)?;
+                // The output index is complete from genesis only when every
+                // block from height zero was committed in order with its full
+                // body.
+                let extends = previous_tip.map(|(height, _)| height + 1) == Some(record.height);
+                let complete = rows.complete
+                    && (record.height == 0 && previous_tip.is_none()
+                        || previous_complete && extends);
+                meta.insert(META_LEDGER_COMPLETE, [u8::from(complete)].as_slice())
+                    .map_err(storage)?;
             }
 
             if record.advance_tip {
@@ -494,19 +766,40 @@ impl NodeStore {
                         .map_err(|_| NodeError::InvalidHash)?;
                     hash
                 };
-                let tx_hashes = {
+                let (tx_hashes, first_output, output_count, key_images) = {
                     let table = write.open_table(HEIGHT_META).map_err(storage)?;
                     let value = table.get(height).map_err(storage)?;
                     match value {
                         Some(bytes) => {
                             let meta: HeightMeta = serde_json::from_slice(bytes.value())?;
-                            meta.tx_hashes
+                            (
+                                meta.tx_hashes,
+                                meta.first_output,
+                                meta.output_count,
+                                meta.key_images,
+                            )
                         }
-                        None => Vec::new(),
+                        None => (Vec::new(), 0, 0, Vec::new()),
                     }
                 };
 
                 remove_height(&write, height)?;
+                {
+                    let mut outputs = write.open_table(OUTPUTS).map_err(storage)?;
+                    for index in first_output..first_output.saturating_add(output_count) {
+                        let _ = outputs.remove(index).map_err(storage)?;
+                    }
+                    let mut spent = write.open_table(SPENT_KEY_IMAGES).map_err(storage)?;
+                    for key_image in &key_images {
+                        let owned = spent
+                            .get(key_image.as_slice())
+                            .map_err(storage)?
+                            .map(|value| value.value());
+                        if owned == Some(height) {
+                            let _ = spent.remove(key_image.as_slice()).map_err(storage)?;
+                        }
+                    }
+                }
                 popped_transactions += 1 + tx_hashes.len() as u64;
                 {
                     let mut index = write.open_table(HASH_TO_HEIGHT).map_err(storage)?;
@@ -545,6 +838,9 @@ impl NodeStore {
             };
 
             let mut meta = write.open_table(META).map_err(storage)?;
+            // `ZEPH-RS-25`: the cached `get_reserve_info` override described
+            // a tip that no longer exists.
+            let _ = meta.remove(META_RESERVE_INFO).map_err(storage)?;
             match new_tip {
                 Some(height) => {
                     let hash = {
@@ -581,6 +877,157 @@ impl NodeStore {
         }
         write.commit().map_err(storage)?;
         Ok(popped)
+    }
+
+    /// Seed an empty store with the network genesis block.
+    ///
+    /// The block is rebuilt exactly like `generate_genesis_block`: the
+    /// configured coinbase blob, `CURRENT_BLOCK_MAJOR_VERSION` and
+    /// `CURRENT_BLOCK_MINOR_VERSION` (1 and 1), timestamp zero, the
+    /// configured nonce, and an empty legacy pricing record. Its reserve
+    /// snapshot is the zero supply with the genesis reward as
+    /// `already_generated_coins`, so the Djed supply is tracked from height
+    /// zero onward (`ZEPH-RS-03`). A store that already has a tip is left
+    /// untouched and its tip hash is returned.
+    pub fn seed_genesis(&self, network: Network) -> Result<Hash32, NodeError> {
+        if let Some((_, hash)) = self.tip()? {
+            return Ok(hash);
+        }
+        let config = network.config();
+        let miner_blob = zephyr_primitives::decode_hex(config.genesis_tx)
+            .ok_or_else(|| NodeError::BadRequest("genesis transaction is not hex".to_owned()))?;
+        let miner_tx = Transaction::from_bytes(&miner_blob)
+            .map_err(|error| NodeError::BadRequest(format!("genesis transaction: {error}")))?;
+        let block = Block {
+            header: zephyr_primitives::BlockHeader {
+                major_version: 1,
+                minor_version: 1,
+                timestamp: 0,
+                prev_id: [0_u8; 32],
+                nonce: config.genesis_nonce,
+                pricing_record: vec![0_u8; zephyr_primitives::pricing_record_size(1)],
+            },
+            miner_tx,
+            tx_hashes: Vec::new(),
+        };
+        let id = block.id();
+        let blob = block.to_bytes();
+        let mut record = BlockRecord::new(0, id);
+        record.header_blob = block.header.to_bytes();
+        record.block_weight = block.miner_tx.to_bytes().len() as u64;
+        record.block_blob = Some(blob);
+        record.timestamp = 0;
+        record.major_version = 1;
+        record.minor_version = 1;
+        record.nonce = config.genesis_nonce;
+        record.difficulty = 1;
+        record.cumulative_difficulty = 1;
+        record.reward = block
+            .miner_tx
+            .prefix
+            .vout
+            .iter()
+            .fold(0_u64, |total, output| total.wrapping_add(output.amount));
+        record.pricing_record = Some(block.header.pricing_record.clone());
+        record.reserve = Some(ReserveSnapshot {
+            height: 0,
+            supply: CirculatingSupply::default(),
+            already_generated_coins: crate::validator::GENESIS_BLOCK_REWARD,
+            pricing_record_height: 0,
+        });
+        self.commit_block(&record)?;
+        Ok(id)
+    }
+
+    /// Rebuild the committed record at `height`, as needed to restore blocks
+    /// after a failed reorganisation.
+    pub fn block_record(&self, height: u64) -> Result<Option<BlockRecord>, NodeError> {
+        let Some(meta) = self.height_meta(height)? else {
+            return Ok(None);
+        };
+        let optional = |result: Result<Vec<u8>, NodeError>| match result {
+            Ok(value) => Ok(Some(value)),
+            Err(NodeError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let optional_text = |result: Result<String, NodeError>| match result {
+            Ok(value) => Ok(Some(value)),
+            Err(NodeError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        };
+        let mut record = BlockRecord::new(height, meta.hash);
+        record.prev_hash = meta.prev_hash;
+        record.header_blob = optional(self.get_header_blob(height))?.unwrap_or_default();
+        record.block_blob = optional(self.get_block(height))?;
+        record.header_json = optional_text(self.get_header_json(height))?;
+        record.block_json = optional_text(self.get_block_json(height))?;
+        record.timestamp = meta.timestamp;
+        record.major_version = meta.major_version;
+        record.minor_version = meta.minor_version;
+        record.nonce = meta.nonce;
+        record.cumulative_difficulty = self
+            .cumulative_difficulty(height)?
+            .unwrap_or(meta.cumulative_difficulty);
+        record.difficulty = meta.difficulty;
+        record.reward = meta.reward;
+        record.block_weight = meta.block_weight;
+        record.pricing_record = self.pricing_record_bytes(height)?;
+        record.transactions = meta
+            .tx_hashes
+            .iter()
+            .filter_map(|hash| match self.get_transaction(hash) {
+                Ok(blob) => Some(Ok((*hash, blob))),
+                Err(NodeError::NotFound(_)) => None,
+                Err(error) => Some(Err(error)),
+            })
+            .collect::<Result<_, _>>()?;
+        record.tx_hashes = meta.tx_hashes;
+        record.reserve = self.reserve_snapshot(height)?;
+        Ok(Some(record))
+    }
+
+    /// Whether the RingCT output index is complete from genesis, so that
+    /// every ring member a transaction can reference is resolvable.
+    pub fn ledger_complete(&self) -> Result<bool, NodeError> {
+        Ok(self.get_meta(META_LEDGER_COMPLETE)?.as_deref() == Some(&[1_u8][..]))
+    }
+
+    /// Number of indexed RingCT outputs.
+    pub fn output_count(&self) -> Result<u64, NodeError> {
+        let read = self.database.begin_read().map_err(storage)?;
+        let table = read.open_table(OUTPUTS).map_err(storage)?;
+        let mut range = table.range(0_u64..).map_err(storage)?;
+        Ok(match range.next_back() {
+            Some(entry) => entry.map_err(storage)?.0.value() + 1,
+            None => 0,
+        })
+    }
+
+    /// Read one RingCT output by its global index.
+    pub fn output(&self, index: u64) -> Result<Option<OutputEntry>, NodeError> {
+        let read = self.database.begin_read().map_err(storage)?;
+        let table = read.open_table(OUTPUTS).map_err(storage)?;
+        let value = table.get(index).map_err(storage)?;
+        value
+            .map(|bytes| OutputEntry::decode(bytes.value()))
+            .transpose()
+    }
+
+    /// Height of the block that spent `key_image`, if it is spent.
+    pub fn key_image_spent_at(&self, key_image: &Hash32) -> Result<Option<u64>, NodeError> {
+        let read = self.database.begin_read().map_err(storage)?;
+        let table = read.open_table(SPENT_KEY_IMAGES).map_err(storage)?;
+        Ok(table
+            .get(key_image.as_slice())
+            .map_err(storage)?
+            .map(|value| value.value()))
+    }
+
+    /// Whether a non-coinbase transaction with this hash is stored.
+    pub fn has_transaction(&self, hash: &Hash32) -> Result<bool, NodeError> {
+        let read = self.database.begin_read().map_err(storage)?;
+        let table = read.open_table(TRANSACTIONS).map_err(storage)?;
+        Ok(table.get(hash.as_slice()).map_err(storage)?.is_some())
     }
 
     /// Read a raw block blob.
@@ -1021,6 +1468,33 @@ impl NodeStore {
             .get(key)
             .map_err(storage)?
             .map(|value| value.value().to_vec()))
+    }
+}
+
+fn ledger_error(error: NodeError) -> crate::validator::ValidationError {
+    crate::validator::ValidationError::Ledger(error.to_string())
+}
+
+impl crate::validator::LedgerView for NodeStore {
+    fn key_image_spent(
+        &self,
+        key_image: &Hash32,
+    ) -> Result<bool, crate::validator::ValidationError> {
+        self.key_image_spent_at(key_image)
+            .map(|height| height.is_some())
+            .map_err(ledger_error)
+    }
+
+    fn transaction_exists(&self, hash: &Hash32) -> Result<bool, crate::validator::ValidationError> {
+        self.has_transaction(hash).map_err(ledger_error)
+    }
+
+    fn output(&self, index: u64) -> Result<Option<OutputEntry>, crate::validator::ValidationError> {
+        NodeStore::output(self, index).map_err(ledger_error)
+    }
+
+    fn complete(&self) -> Result<bool, crate::validator::ValidationError> {
+        self.ledger_complete().map_err(ledger_error)
     }
 }
 

@@ -143,3 +143,27 @@ fn zeph_rs_16_untrusted_counts_cap_preallocation() {
     blob.resize(blob.len() + count, 0);
     assert!(Transaction::from_bytes(&blob).is_err());
 }
+
+/// `ZR-05`, re-verified against the reference for 08b: the Zephyr
+/// `transaction_prefix` serializer has no version bound (upstream Monero's
+/// `version == 0 || CURRENT_TRANSACTION_VERSION < version` check was not
+/// kept), so version 0 and version 200 decode exactly as C++ decodes them.
+/// The node validator rejects both (`zephyr-node` `validator.rs`), so a block
+/// carrying them fails consensus validation rather than deserialization,
+/// which is where C++ rejects it too.
+#[test]
+fn zr_05_codec_accepts_any_version_like_the_cxx_serializer() {
+    let file: TransactionsFile = load("devnet_txs.json");
+    let golden = Transaction::from_bytes(&decode_hex(&file.transactions[0].as_hex).unwrap())
+        .expect("golden transaction");
+    assert!(golden.prefix.version >= 2);
+    assert!(golden.prefix.version <= zephyr_primitives::CURRENT_TRANSACTION_VERSION);
+    for version in [0_u64, 200] {
+        let mut tx = golden.clone();
+        tx.prefix.version = version;
+        let blob = tx.to_bytes();
+        let decoded = Transaction::from_bytes(&blob).expect("C++ decodes any version");
+        assert_eq!(decoded.prefix.version, version);
+        assert_eq!(decoded.to_bytes(), blob);
+    }
+}

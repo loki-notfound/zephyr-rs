@@ -35,10 +35,16 @@ field for field from `p2p_protocol_defs.h` and
 `cryptonote_protocol_defs.h`. A shadow sync round performs
 `COMMAND_HANDSHAKE`, `NOTIFY_REQUEST_CHAIN`, and `NOTIFY_REQUEST_GET_OBJECTS`,
 checks each block id, parent link, and transaction hash, runs the full
-`BlockValidator`, and commits the blocks with their reserve snapshots into
-`redb`. `COMMAND_TIMED_SYNC` and `COMMAND_PING` are available to the
-caller. The store must contain the genesis block before the first request,
+production `BlockValidator` (RingCT semantics, ring member resolution, CLSAG,
+key image double spends, Djed pricing and reserve rules), and commits the
+blocks with their output index, spent key images, and reserve snapshots into
+`redb`. A heavier peer chain that forks below the local tip is adopted by
+popping to the common ancestor; a failed fork restores the original chain.
+`COMMAND_TIMED_SYNC` and `COMMAND_PING` are available to the caller. An empty
+store is seeded with the network genesis block before the first request,
 because the peer validates that the sparse chain history ends at genesis.
+Proof of work is not verified without a RandomX backend, so `get_info`
+reports `untrusted: true`.
 
 The restricted RPC server answers `GET`/`POST /get_info`, `/getinfo`,
 `/get_height`, `/getheight`, and `POST /json_rpc` with `get_info`,

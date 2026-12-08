@@ -36,6 +36,19 @@ pub mod rct_type {
     pub const BULLETPROOF_PLUS: u8 = 6;
 }
 
+/// `CURRENT_TRANSACTION_VERSION` from `cryptonote_config.h`.
+///
+/// The Zephyr `transaction_prefix` serializer (`cryptonote_basic.h`) does
+/// not bound the version: unlike upstream Monero it has no
+/// `version == 0 || CURRENT_TRANSACTION_VERSION < version` check, so
+/// [`TransactionPrefix::read`] accepts every varint as C++ does (`ZR-05`,
+/// re-verified for 08b). The bound is a consensus rule enforced by the node
+/// validator: `Blockchain::check_tx_inputs` accepts non-coinbase versions
+/// `2..=2` before the Djed hard fork and `2..=CURRENT_TRANSACTION_VERSION`
+/// from it, and `prevalidate_miner_transaction` requires a coinbase version
+/// above one.
+pub const CURRENT_TRANSACTION_VERSION: u64 = 3;
+
 /// Legacy v1 pricing record size (`pricing_record_pre`).
 pub const PRICING_RECORD_V1_SIZE: usize = 24;
 /// v2 pricing record size.

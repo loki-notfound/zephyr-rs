@@ -12,6 +12,8 @@ use zephyr_oracle::PricingRecord;
 use zephyr_primitives::hardforks::{HF_VERSION_PR_UPDATE, HF_VERSION_V6};
 use zephyr_primitives::{Asset, COIN};
 
+use crate::quad::Quad;
+
 /// Number of historical pricing records averaged by the 24 hour moving average.
 pub const MOVING_AVERAGE_WINDOW: usize = 719;
 /// Divisor used by the moving average, including the current record.
@@ -288,6 +290,13 @@ pub fn moving_average_reserve_ratio(history: &[PricingRecord], reserve_ratio: u6
 }
 
 /// `get_stable_coin_price`.
+///
+/// The depeg test `reserve_ratio < 1.0` runs in `cpp_bin_float_quad` in the
+/// C++ reference: `assets = zeph * oracle_price`, then `/ num_stables`, then
+/// `/ COIN`, each rounded to 113 bits. It is reproduced with [`Quad`]
+/// (`ZEPH-RS-04`); an `f64` port rounds `zeph * spot` one atomic unit below
+/// `stables * COIN` up to exactly `1.0` and skips the worst case rate. The
+/// worst case rate itself is `uint128_t` integer division, as in C++.
 #[must_use]
 pub fn stable_coin_price(supply: &CirculatingSupply, oracle_price: u64) -> u64 {
     if oracle_price == 0 {
@@ -299,16 +308,25 @@ pub fn stable_coin_price(supply: &CirculatingSupply, oracle_price: u64) -> u64 {
     if stables == 0 {
         return rate;
     }
-    let assets = zeph as f64 * oracle_price as f64;
-    let ratio = assets / stables as f64 / COIN as f64;
-    if ratio < 1.0 {
-        let worst = quantise(u128::from(supply.zeph) * u128::from(COIN) / stables);
+    let assets = Quad::from_u128(zeph).mul(Quad::from_u64(oracle_price));
+    let ratio_atomized = assets.div(Quad::from_u128(stables));
+    let ratio = ratio_atomized.div(Quad::from_u64(COIN));
+    if ratio < Quad::from_u64(1) {
+        let worst = quantise(zeph * u128::from(COIN) / stables);
         return to_u64(worst);
     }
     rate
 }
 
 /// `get_reserve_coin_price`.
+///
+/// Every step runs in `cpp_bin_float_quad` in the C++ reference and is
+/// reproduced with [`Quad`] (`ZEPH-RS-04`): `liabilities = stables * COIN /
+/// exchange_rate`, `equity = zeph - liabilities`, then `equity * COIN /
+/// reserves`. The overflow guard compares the quad value against
+/// `UINT64_MAX` exactly (an `f64` comparison against `u64::MAX as f64` tests
+/// `2^64` instead), and the result is truncated, quantised, and clamped to
+/// `price_r_min`.
 #[must_use]
 pub fn reserve_coin_price(supply: &CirculatingSupply, exchange_rate: u64) -> u64 {
     if exchange_rate == 0 {
@@ -317,31 +335,46 @@ pub fn reserve_coin_price(supply: &CirculatingSupply, exchange_rate: u64) -> u64
     if supply.reserves == 0 {
         return RESERVE_COIN_PRICE_MIN;
     }
-    let assets = supply.zeph as f64;
-    let liabilities = supply.stables as f64 * COIN as f64 / exchange_rate as f64;
-    let equity = assets - liabilities;
-    if equity < 0.0 {
+    let assets = Quad::from_u64(supply.zeph);
+    let liabilities = Quad::from_u64(supply.stables)
+        .mul(Quad::from_u64(COIN))
+        .div(Quad::from_u64(exchange_rate));
+    let equity = assets.sub(liabilities);
+    if equity.is_negative() {
         return RESERVE_COIN_PRICE_MIN;
     }
-    let price = equity * COIN as f64 / supply.reserves as f64;
-    if price > u64::MAX as f64 {
+    let price = equity
+        .mul(Quad::from_u64(COIN))
+        .div(Quad::from_u64(supply.reserves));
+    if price > Quad::from_u64(u64::MAX) {
         return 0;
     }
-    let price = (price as u64) - (price as u64 % PRICE_QUANTUM);
-    price.max(RESERVE_COIN_PRICE_MIN)
+    let price = price.to_u64_truncated();
+    (price - price % PRICE_QUANTUM).max(RESERVE_COIN_PRICE_MIN)
 }
 
 /// `get_yield_coin_price`.
+///
+/// `yield_reserve * COIN / yield_coins` runs in `cpp_bin_float_quad` in the
+/// C++ reference and is reproduced with [`Quad`] (`ZEPH-RS-04`), with the
+/// exact `> UINT64_MAX` guard.
+///
+/// Unlike [`reserve_coin_price`], the C++ helper does not clamp the
+/// quantised result to `price_y_min`; `price_y_min` is only returned when
+/// either supply is zero. The audit suggestion to add the clamp was checked
+/// against `cryptonote_tx_utils.cpp` and rejected: adding it would fork from
+/// the reference whenever the yield price falls below 1.0.
 #[must_use]
 pub fn yield_coin_price(supply: &CirculatingSupply) -> u64 {
     if supply.yield_reserve == 0 || supply.yield_coins == 0 {
         return YIELD_COIN_PRICE_MIN;
     }
-    let reserve = supply.yield_reserve as f64 * COIN as f64;
-    let price = reserve / supply.yield_coins as f64;
-    if price > u64::MAX as f64 {
+    let price = Quad::from_u64(supply.yield_reserve)
+        .mul(Quad::from_u64(COIN))
+        .div(Quad::from_u64(supply.yield_coins));
+    if price > Quad::from_u64(u64::MAX) {
         return 0;
     }
-    let price = price as u64;
+    let price = price.to_u64_truncated();
     price - (price % PRICE_QUANTUM)
 }

@@ -10,10 +10,16 @@ description = "Pure Rust Zephyr node storage, consensus replay, and restricted J
 
 [features]
 default = ["std"]
-std = ["zephyr-djed/std", "zephyr-oracle/std", "zephyr-primitives/std"]
+std = [
+    "zephyr-crypto/std",
+    "zephyr-djed/std",
+    "zephyr-oracle/std",
+    "zephyr-primitives/std",
+]
 # Enables the proof of work verification path. A RandomX backend must be
-# installed with BlockValidator::with_pow; the default build skips PoW so that
-# golden header, oracle, and Djed replay stays fast and independent of RandomX.
+# installed with BlockValidator::with_pow (or LevinClient::with_pow for P2P
+# sync); the default build skips PoW so that golden header, oracle, and Djed
+# replay stays fast and independent of RandomX.
 pow-verify = []
 
 [dependencies]
@@ -25,6 +31,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
+zephyr-crypto.workspace = true
 zephyr-djed.workspace = true
 zephyr-http.workspace = true
 zephyr-oracle.workspace = true
@@ -32,6 +39,7 @@ zephyr-primitives.workspace = true
 
 [dev-dependencies]
 zephyr-diff-oracle.workspace = true
+zephyr-wallet.workspace = true
 
 [lints]
 workspace = true

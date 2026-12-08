@@ -8,6 +8,7 @@
 
 mod conversion;
 mod math;
+mod quad;
 
 pub use conversion::{
     asset_to_zeph_fee, conversion_rate, converted_amount, fee_in_asset_equivalent,

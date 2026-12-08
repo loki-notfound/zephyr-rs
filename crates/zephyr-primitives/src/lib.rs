@@ -35,5 +35,5 @@ pub use hex::{decode_hex, decode_hex_array, hex_nibble};
 pub use network::{Network, NetworkConfig};
 pub use types::{
     pricing_record_size, Block, BlockHeader, Signature, Transaction, TransactionPrefix, TxIn,
-    TxOut, TxOutTarget, TxOutToScript,
+    TxOut, TxOutTarget, TxOutToScript, CURRENT_TRANSACTION_VERSION,
 };

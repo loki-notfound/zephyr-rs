@@ -270,3 +270,23 @@ fn hex_to_bytes(hex: &str) -> Vec<u8> {
         })
         .collect()
 }
+
+/// `ZR-05`: `CURRENT_TRANSACTION_VERSION` is read from `cryptonote_config.h`.
+#[test]
+fn current_transaction_version_matches_cryptonote_config_h() {
+    assert_eq!(zephyr_primitives::CURRENT_TRANSACTION_VERSION, 3);
+    let Some(text) = read_reference("src/cryptonote_config.h") else {
+        eprintln!("reference checkout missing, skipping transaction version parity test");
+        return;
+    };
+    let line = text
+        .lines()
+        .find(|line| line.contains("#define CURRENT_TRANSACTION_VERSION"))
+        .expect("CURRENT_TRANSACTION_VERSION define");
+    let value: u64 = line
+        .split_whitespace()
+        .nth(2)
+        .and_then(|value| value.parse().ok())
+        .expect("numeric CURRENT_TRANSACTION_VERSION");
+    assert_eq!(value, zephyr_primitives::CURRENT_TRANSACTION_VERSION);
+}

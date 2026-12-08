@@ -7,7 +7,8 @@ use crate::network::Network;
 
 /// Version 3: Djed and pricing records become active.
 pub const HF_VERSION_DJED: u8 = 3;
-/// Version 4: pricing record canonical message update.
+/// Version 4: pricing record update. The oracle still signs `moving_average`
+/// at this version; the signed message drops it from version 5 onward.
 pub const HF_VERSION_PR_UPDATE: u8 = 4;
 /// Version 5: fee and conversion changes.
 pub const HF_VERSION_V5: u8 = 5;
