@@ -1464,10 +1464,37 @@ impl LevinClient {
         wanted: &[Hash32],
         local_difficulty: u128,
     ) -> Result<(u64, u64), P2pError> {
-        // Download the whole alternative chain before touching the store.
-        let mut alternative = Vec::with_capacity(wanted.len());
+        // Download the alternative chain under a strict total byte cap and
+        // reject mismatched block ids as each chunk arrives.
+        const MAX_REORG_BYTES: usize = 64 * 1024 * 1024;
+        let mut alternative = Vec::with_capacity(wanted.len().min(4096));
+        let mut total_bytes = 0usize;
         for chunk in wanted.chunks(BLOCKS_PER_CHUNK) {
-            alternative.extend(self.fetch_blocks(chunk)?);
+            let fetched = self.fetch_blocks(chunk)?;
+            for (expected, entry) in fetched {
+                let entry_bytes = entry.block.len().saturating_add(
+                    entry
+                        .txs
+                        .iter()
+                        .map(Bytes::len)
+                        .fold(0usize, usize::saturating_add),
+                );
+                total_bytes = total_bytes.saturating_add(entry_bytes);
+                if total_bytes > MAX_REORG_BYTES {
+                    return Err(P2pError::InvalidChain(format!(
+                        "reorganisation candidate exceeds {MAX_REORG_BYTES} byte cap"
+                    )));
+                }
+                let block = Block::from_bytes(&entry.block).map_err(|error| {
+                    P2pError::InvalidChain(format!("invalid reorg candidate block: {error}"))
+                })?;
+                if block.id() != expected {
+                    return Err(P2pError::InvalidChain(
+                        "reorg candidate block id mismatch".to_string(),
+                    ));
+                }
+                alternative.push((expected, entry));
+            }
         }
         // Like `handle_alternative_block`, check every candidate block's
         // linkage, retarget, and proof of work, and the real cumulative
