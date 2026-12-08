@@ -916,6 +916,23 @@ fn short_chain_history_matches_the_cpp_sparse_pattern() {
     assert_eq!(unique.len(), ids.len(), "history ids must be unique");
 }
 
+/// The HF11 miner output `validate_miner_transaction` requires for a coinbase
+/// only block at `height` on a chain of coinbase only blocks whose genesis
+/// reward is `GENESIS_BLOCK_REWARD`: the base reward minus the reserve and
+/// yield rewards. Genesis itself keeps a placeholder amount.
+fn synthetic_miner_amount(height: u64) -> u64 {
+    if height == 0 {
+        return 1_000_000;
+    }
+    let mut generated = zephyr_node::validator::GENESIS_BLOCK_REWARD;
+    let mut base = 0;
+    for _ in 1..=height {
+        base = zephyr_node::block_reward(0, 1, generated).expect("reward");
+        generated = zephyr_node::next_generated_coins(generated, base);
+    }
+    base - zephyr_djed::reserve_reward(base, 11) - zephyr_djed::zeph_yield_reward(base)
+}
+
 /// Build the block header, coinbase, and optional non-coinbase transaction of
 /// a synthetic chain used by the mock peer test.
 fn synthetic_block(
@@ -931,7 +948,7 @@ fn synthetic_block(
             unlock_time: height + 60,
             vin: vec![TxIn::Gen { height }],
             vout: vec![TxOut {
-                amount: 1_000_000 + height,
+                amount: synthetic_miner_amount(height),
                 target: TxOutTarget::TaggedKey {
                     key: [0x11; 32],
                     asset_type: asset.clone(),
@@ -1156,6 +1173,15 @@ fn shadow_sync_commits_blocks_from_a_mock_levin_peer() {
     record.cumulative_difficulty = 1;
     record.block_weight = genesis.to_bytes().len() as u64;
     record.pricing_record = Some(genesis.header.pricing_record.clone());
+    // Like `seed_genesis`, the genesis carries the reserve snapshot that
+    // seeds `already_generated_coins`, so the base reward of every synced
+    // block is known and its coinbase amounts are checked.
+    record.reserve = Some(zephyr_node::build_reserve_snapshot(
+        0,
+        &CirculatingSupply::default(),
+        zephyr_node::validator::GENESIS_BLOCK_REWARD,
+        0,
+    ));
     store.commit_block(&record).expect("seed genesis");
 
     let local = ChainState::from_store(&store).expect("local state");

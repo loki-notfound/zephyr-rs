@@ -41,7 +41,9 @@ use tokio_util::codec::{Decoder, Encoder};
 use zephyr_primitives::{Block, Network, Transaction};
 
 use crate::difficulty::{
-    next_block_version, next_difficulty_for_store, weight_median, REWARD_BLOCKS_WINDOW,
+    difficulty_blocks_count, difficulty_window_start, next_block_version,
+    next_difficulty_for_store, next_difficulty_for_window, weight_median, DIFFICULTY_BLOCKS_COUNT,
+    REWARD_BLOCKS_WINDOW,
 };
 use crate::storage::{to_hex, BlockRecord, Hash32, NodeError, NodeStore};
 use crate::validator::{
@@ -49,7 +51,7 @@ use crate::validator::{
     SharedPowVerifier, ValidationContext, ValidatorConfig, TIMESTAMP_CHECK_WINDOW,
     UNAUDITABLE_ZEPH_AMOUNT,
 };
-use zephyr_primitives::hardforks::{schedule, HF_VERSION_V11_FORK_HEIGHT};
+use zephyr_primitives::hardforks::{fork_version_for_height, schedule, HF_VERSION_V11_FORK_HEIGHT};
 
 /// `COMMAND_HANDSHAKE` from `p2p_protocol_defs.h`.
 pub const COMMAND_HANDSHAKE_ID: u32 = 1001;
@@ -1467,6 +1469,11 @@ impl LevinClient {
         for chunk in wanted.chunks(BLOCKS_PER_CHUNK) {
             alternative.extend(self.fetch_blocks(chunk)?);
         }
+        // Like `handle_alternative_block`, check every candidate block's
+        // linkage, retarget, and proof of work, and the real cumulative
+        // difficulty of the candidate chain, before a single local block is
+        // popped.
+        self.verify_alternative_chain(store, ancestor_height, &alternative, local_difficulty)?;
         let tip_height = store.tip()?.map_or(0, |(height, _)| height);
         let mut saved = Vec::new();
         for height in ancestor_height + 1..=tip_height {
@@ -1506,6 +1513,127 @@ impl LevinClient {
             return Err(error);
         }
         Ok((popped, committed))
+    }
+
+    /// Pre-checks an alternative chain that forks after `ancestor_height`
+    /// without touching the store.
+    ///
+    /// For each candidate block, in order: the id matches the requested one,
+    /// the block links to its predecessor on the candidate chain, the
+    /// difficulty is the retarget over the candidate chain (stored blocks up
+    /// to the ancestor, candidate blocks above it), and, with the
+    /// `pow-verify` feature, the proof of work meets that difficulty. The
+    /// RandomX seed of a candidate block is resolved on the candidate chain:
+    /// a seed height above the ancestor is a candidate block
+    /// (`get_altblock_longhash`). Finally the candidate chain must carry more
+    /// cumulative difficulty than `local_difficulty`.
+    fn verify_alternative_chain(
+        &self,
+        store: &NodeStore,
+        ancestor_height: u64,
+        alternative: &[(Hash32, BlockCompleteEntry)],
+        local_difficulty: u128,
+    ) -> Result<(), P2pError> {
+        let pow = if cfg!(feature = "pow-verify") {
+            Some(self.pow.as_ref().ok_or_else(|| {
+                P2pError::InvalidChain(
+                    "proof of work verification is enabled but no backend is installed".to_owned(),
+                )
+            })?)
+        } else {
+            None
+        };
+        let fixed_schedule = !schedule(self.network).forks.is_empty();
+        // Retarget window entries, oldest first, starting at `window_base`.
+        let window_base = difficulty_window_start(ancestor_height + 1, DIFFICULTY_BLOCKS_COUNT);
+        let mut timestamps = Vec::new();
+        let mut cumulative = Vec::new();
+        if window_base <= ancestor_height {
+            for meta in store.meta_range(window_base, ancestor_height)? {
+                timestamps.push(meta.timestamp);
+                cumulative.push(meta.cumulative_difficulty);
+            }
+        }
+        let mut cumulative_difficulty = store
+            .cumulative_difficulty(ancestor_height)?
+            .ok_or_else(|| NodeError::NotFound(format!("block {ancestor_height}")))?;
+        let mut previous = store.get_block_hash(ancestor_height)?;
+        // `next_block_version` on a network without a static schedule reads
+        // the version of the parent block.
+        let mut previous_version = store
+            .height_meta(ancestor_height)?
+            .map_or(1, |meta| meta.major_version.max(1));
+        for (index, (expected, entry)) in alternative.iter().enumerate() {
+            let height = ancestor_height + 1 + index as u64;
+            let invalid = |reason: String| P2pError::InvalidBlock { height, reason };
+            let block = Block::from_bytes(&entry.block)
+                .map_err(|error| P2pError::Epee(error.to_string()))?;
+            if block.id() != *expected {
+                return Err(invalid(
+                    "alternative block id does not match the requested id".to_owned(),
+                ));
+            }
+            if block.header.prev_id != previous {
+                return Err(invalid(
+                    "alternative block does not link to its predecessor".to_owned(),
+                ));
+            }
+            let hf_version = if fixed_schedule {
+                fork_version_for_height(self.network, height)
+            } else {
+                previous_version
+            };
+            let difficulty = match self.fixed_difficulty {
+                Some(fixed) => fixed,
+                None => {
+                    let offset =
+                        difficulty_window_start(height, difficulty_blocks_count(hf_version));
+                    if offset >= height {
+                        1
+                    } else {
+                        let start = (offset - window_base) as usize;
+                        next_difficulty_for_window(
+                            &timestamps[start..],
+                            &cumulative[start..],
+                            hf_version,
+                        )
+                    }
+                }
+            };
+            if let Some(pow) = pow {
+                let hashing_blob = block.hashing_blob();
+                let result = match pow.seed_height(height) {
+                    Some(seed_height) => {
+                        let seed = if seed_height <= ancestor_height {
+                            store.get_block_hash(seed_height)?
+                        } else {
+                            alternative[(seed_height - ancestor_height - 1) as usize].0
+                        };
+                        pow.verify_with_seed(&hashing_blob, difficulty, height, &seed)
+                    }
+                    None => pow.verify(&hashing_blob, difficulty, height),
+                };
+                result.map_err(|error| {
+                    invalid(format!(
+                        "alternative block fails proof of work before reorganisation: {error}"
+                    ))
+                })?;
+            }
+            cumulative_difficulty = cumulative_difficulty
+                .checked_add(u128::from(difficulty))
+                .ok_or_else(|| invalid("cumulative difficulty overflow".to_owned()))?;
+            timestamps.push(block.header.timestamp);
+            cumulative.push(cumulative_difficulty);
+            previous = *expected;
+            previous_version = block.header.major_version.max(1);
+        }
+        if cumulative_difficulty <= local_difficulty {
+            return Err(P2pError::InvalidChain(format!(
+                "alternative chain carries {cumulative_difficulty} cumulative difficulty, \
+                 not more than the local {local_difficulty}"
+            )));
+        }
+        Ok(())
     }
 
     fn commit_entry(

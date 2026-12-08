@@ -339,12 +339,15 @@ fn empty_record() -> Vec<u8> {
     vec![0; pricing_record_size(11)]
 }
 
-/// The production policy without supply tracking (the mock chain has no
-/// reserve history) and with a fixed difficulty.
+/// The production policy without supply tracking or coinbase amounts (the
+/// mock chain has no reserve or emission history, so its coinbase pays a
+/// placeholder amount) and with a fixed difficulty. Coinbase amounts are
+/// covered by `tests/coinbase.rs`.
 fn production() -> BlockValidator {
     let validator = BlockValidator::new(ValidatorConfig {
         fixed_difficulty: Some(1),
         require_supply: false,
+        require_coinbase_amounts: false,
         ..ValidatorConfig::for_network(Network::Mainnet)
     });
     #[cfg(feature = "pow-verify")]
@@ -612,6 +615,7 @@ fn zeph_rs_03_conversion_rules_are_enforced_end_to_end() {
         let validator = BlockValidator::new(ValidatorConfig {
             fixed_difficulty: Some(1),
             require_supply: false,
+            require_coinbase_amounts: false,
             history_complete: false,
             verify_oracle_signature: false,
             ..ValidatorConfig::for_network(Network::Mainnet)

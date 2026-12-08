@@ -16,11 +16,15 @@ std = [
     "zephyr-oracle/std",
     "zephyr-primitives/std",
 ]
-# Enables the proof of work verification path. A RandomX backend must be
-# installed with BlockValidator::with_pow (or LevinClient::with_pow for P2P
-# sync); the default build skips PoW so that golden header, oracle, and Djed
-# replay stays fast and independent of RandomX.
+# Enables the proof of work verification path. A backend must be installed
+# with BlockValidator::with_pow (or LevinClient::with_pow for P2P sync); the
+# default build skips PoW so that golden header, oracle, and Djed replay stays
+# fast and independent of RandomX.
 pow-verify = []
+# Real RandomX proof of work through the isolated `zephyr-pow` crate, the only
+# workspace crate that links C++. Without this feature `zephyr-node` stays
+# 100% pure Rust; this crate keeps `#![forbid(unsafe_code)]` either way.
+randomx = ["pow-verify", "dep:zephyr-pow"]
 
 [dependencies]
 bytes.workspace = true
@@ -36,6 +40,7 @@ zephyr-djed.workspace = true
 zephyr-http.workspace = true
 zephyr-oracle.workspace = true
 zephyr-primitives.workspace = true
+zephyr-pow = { workspace = true, optional = true }
 
 [dev-dependencies]
 zephyr-diff-oracle.workspace = true

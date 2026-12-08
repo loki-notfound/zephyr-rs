@@ -29,6 +29,20 @@ use zephyr_primitives::{
 const NETWORK: Network = Network::Fakechain;
 const PEER_ID: u64 = 0xAABB;
 
+/// The HF11 miner output of a coinbase only block at `height` on a chain of
+/// coinbase only blocks below the full reward zone: `get_block_reward` from
+/// the seeded genesis `already_generated_coins`, minus the reserve and yield
+/// rewards, exactly what `validate_miner_transaction` requires.
+fn miner_amount(height: u64) -> u64 {
+    let mut generated = zephyr_node::validator::GENESIS_BLOCK_REWARD;
+    let mut base = 0;
+    for _ in 1..=height {
+        base = block_reward(0, 1, generated).unwrap();
+        generated = next_generated_coins(generated, base);
+    }
+    base - zephyr_djed::reserve_reward(base, 11) - zephyr_djed::zeph_yield_reward(base)
+}
+
 /// A coinbase only HF11 block. `salt` makes sibling blocks on two forks
 /// distinct; `bad_height` writes a wrong coinbase height.
 fn block(prev: Hash32, height: u64, salt: u8, bad_height: bool) -> Block {
@@ -56,7 +70,7 @@ fn block(prev: Hash32, height: u64, salt: u8, bad_height: bool) -> Block {
                     height: if bad_height { height + 7 } else { height },
                 }],
                 vout: vec![TxOut {
-                    amount: 1_000_000,
+                    amount: miner_amount(height),
                     target: TxOutTarget::TaggedKey {
                         key: key.0,
                         asset_type: b"ZPH".to_vec(),

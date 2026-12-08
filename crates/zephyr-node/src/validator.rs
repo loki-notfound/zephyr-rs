@@ -7,7 +7,12 @@
 //! - header hard fork version and previous block linkage,
 //! - median timestamp bounds and the two hour future limit,
 //! - pricing record structure, RSA-512 signature, and derived moving averages,
-//! - coinbase prevalidation,
+//! - coinbase prevalidation and the full `validate_miner_transaction`
+//!   reward rules: output count and asset layout per hard fork, the
+//!   governance outputs and the HF11 unauditable payout, per asset fee
+//!   outputs, and the base reward minus reserve and yield plus fees,
+//!   computed in wrapping `uint64_t` arithmetic exactly like C++
+//!   (`ZEPH-CSB-005`),
 //! - transaction asset classification, conversion pricing record references,
 //!   converted amount parity, and the Djed reserve ratio rules,
 //! - the transaction rules of `check_tx_semantic`, `check_tx_outputs`, and
@@ -30,14 +35,16 @@
 //! for golden replay and regtest fixed difficulty, `validate_block` reports
 //! `pow_checked = false` and never pretends that proof of work was verified.
 //! With the feature on a [`PowVerifier`] backend must be installed with
-//! [`BlockValidator::with_pow`]. The repository does not ship a RandomX backend
-//! yet; the trait is the exact seam where one plugs in.
+//! [`BlockValidator::with_pow`]. The `randomx` feature implies `pow-verify`
+//! and provides the backend: `zephyr_pow::RandomXPowVerifier` from the
+//! isolated `crates/zephyr-pow` crate, the only crate that links C++ (see
+//! [`crate::pow`]).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use thiserror::Error;
 use zephyr_crypto::ringct::{verify_clsags, verify_semantics};
-use zephyr_crypto::PublicKey;
+use zephyr_crypto::{derive_public_key, key_derivation, Address, PublicKey, SecretKey};
 use zephyr_djed::{
     conversion_rate, fee_in_asset_equivalent, fee_in_zeph_equivalent, ma_reserve_ratio,
     moving_average_price, moving_average_reserve_coin_price, moving_average_reserve_ratio,
@@ -50,8 +57,8 @@ use zephyr_djed::{
 use zephyr_oracle::PricingRecord;
 use zephyr_primitives::hardforks::{
     fork_version_for_height, HF_VERSION_AUDIT, HF_VERSION_AUDIT_EXTENSION, HF_VERSION_DJED,
-    HF_VERSION_PAUSE, HF_VERSION_PR_UPDATE, HF_VERSION_V11, HF_VERSION_V5, HF_VERSION_V6,
-    HF_VERSION_V7,
+    HF_VERSION_PAUSE, HF_VERSION_PR_UPDATE, HF_VERSION_V11, HF_VERSION_V11_FORK_HEIGHT,
+    HF_VERSION_V5, HF_VERSION_V6, HF_VERSION_V7,
 };
 use zephyr_primitives::{
     cn_fast_hash, pricing_record_size, tree_hash, Asset, Block, BlockHeader, Network, Transaction,
@@ -153,6 +160,12 @@ pub enum ValidationError {
     /// The coinbase transaction is malformed.
     #[error("invalid miner transaction: {0}")]
     MinerTransaction(&'static str),
+    /// The coinbase reward outputs break `validate_miner_transaction`.
+    #[error("invalid miner transaction reward: {0}")]
+    MinerReward(String),
+    /// Coinbase amounts must be checked but the base reward is unknown.
+    #[error("coinbase amounts cannot be checked at height {0}: the base reward is unknown")]
+    BaseRewardUnavailable(u64),
     /// A block transaction is missing.
     #[error("missing transaction {0}")]
     MissingTransaction(String),
@@ -541,6 +554,13 @@ pub struct ValidatorConfig {
     /// window fixtures set it to false and check moving averages only once
     /// a full window is available.
     pub history_complete: bool,
+    /// Whether the coinbase reward amounts are checked with the full
+    /// `validate_miner_transaction` rules. The block base reward
+    /// ([`ValidationContext::base_reward`], the `get_block_reward` result)
+    /// must then be known, or the block is rejected. Partial window replay
+    /// fixtures only know the summed coinbase output from the golden header,
+    /// which is not the base reward, so they turn this off.
+    pub require_coinbase_amounts: bool,
 }
 
 impl ValidatorConfig {
@@ -564,6 +584,7 @@ impl ValidatorConfig {
             require_supply: false,
             require_ledger: false,
             history_complete: false,
+            require_coinbase_amounts: false,
         }
     }
 
@@ -571,7 +592,8 @@ impl ValidatorConfig {
     ///
     /// Every check is on (`ZEPH-RS-03` / `ZR-03`): contiguous heights,
     /// resolvable pricing record references, a tracked reserve supply, a
-    /// complete ledger, and the full pricing history. The difficulty is not
+    /// complete ledger, the full pricing history, and the full coinbase
+    /// reward rules. The difficulty is not
     /// fixed; the caller supplies the retarget result per block.
     #[must_use]
     pub fn for_network(network: Network) -> Self {
@@ -587,6 +609,7 @@ impl ValidatorConfig {
             require_supply: true,
             require_ledger: true,
             history_complete: true,
+            require_coinbase_amounts: true,
         }
     }
 
@@ -611,13 +634,38 @@ impl Default for ValidatorConfig {
 /// the expected difficulty, and the block height so the backend can select the
 /// correct RandomX seed.
 pub trait PowVerifier {
-    /// Verify the proof of work for a block.
+    /// Verify the proof of work for a block of the stored chain at `height`.
+    /// The backend resolves its own seed, if it needs one.
     fn verify(
         &self,
         hashing_blob: &[u8],
         difficulty: u64,
         height: u64,
     ) -> Result<(), ValidationError>;
+
+    /// The height whose block id keys the hash at `height`, for backends
+    /// that need a seed (`rx_seedheight` for RandomX). `None` means the
+    /// backend needs no seed. A caller that verifies blocks of an
+    /// alternative chain resolves the seed on that chain and calls
+    /// [`Self::verify_with_seed`].
+    fn seed_height(&self, height: u64) -> Option<u64> {
+        let _ = height;
+        None
+    }
+
+    /// Verify the proof of work with an explicit seed block id, the way
+    /// `get_altblock_longhash` keys RandomX for an alternative block. The
+    /// default ignores the seed and calls [`Self::verify`].
+    fn verify_with_seed(
+        &self,
+        hashing_blob: &[u8],
+        difficulty: u64,
+        height: u64,
+        seed_hash: &Hash32,
+    ) -> Result<(), ValidationError> {
+        let _ = seed_hash;
+        self.verify(hashing_blob, difficulty, height)
+    }
 }
 
 /// A structural verifier for regtest fixed difficulty one.
@@ -845,6 +893,7 @@ impl BlockValidator {
         let mut tallies = ConversionTallies::default();
         let mut delta = ReserveDelta::default();
         let mut outcomes = Vec::with_capacity(block.tx_hashes.len());
+        let mut fee_map = FeeMap::new();
         for tx_hash in &block.tx_hashes {
             if !seen.insert(*tx_hash) {
                 return Err(ValidationError::Transaction(
@@ -897,7 +946,27 @@ impl BlockValidator {
             if let TxClassification::Conversion(tx_type) = outcome.classification {
                 delta.add_conversion(tx_type, tx.prefix.amount_burnt, tx.prefix.amount_minted);
             }
+            // `fee_map[fee_asset_type] += fee`, keyed by the source asset and
+            // renamed from the audit fork on, in wrapping `uint64_t`.
+            let fee = transaction_fee(tx).map_err(|reason| {
+                ValidationError::Transaction(crate::storage::to_hex(tx_hash), reason.to_owned())
+            })?;
+            add_fee(&mut fee_map, outcome.source, hf_version, fee);
             outcomes.push(outcome);
+        }
+
+        if self.config.require_coinbase_amounts {
+            let base_reward = context
+                .base_reward
+                .ok_or(ValidationError::BaseRewardUnavailable(height))?;
+            validate_miner_reward(
+                &block.miner_tx,
+                height,
+                hf_version,
+                base_reward,
+                &fee_map,
+                self.config.network,
+            )?;
         }
 
         // `handle_block_to_main_chain` splits the base reward whether or not
@@ -1159,6 +1228,16 @@ impl BlockValidator {
             return Err(ValidationError::MinerTransaction(
                 "coinbase unlock time does not match the mined money window",
             ));
+        }
+        // `check_outs_overflow`: the plain sum of every output amount must
+        // fit in `uint64_t`, so no per asset sum below can wrap.
+        let mut money = 0_u64;
+        for output in &tx.prefix.vout {
+            money = money
+                .checked_add(output.amount)
+                .ok_or(ValidationError::MinerTransaction(
+                    "coinbase output amounts overflow",
+                ))?;
         }
         for output in &tx.prefix.vout {
             if !matches!(output.target, TxOutTarget::TaggedKey { .. }) {
@@ -1678,6 +1757,285 @@ pub fn next_generated_coins(already_generated_coins: u64, base_reward: u64) -> u
     } else {
         MONEY_SUPPLY
     }
+}
+
+/// Per asset fee totals of a block, the C++ `fee_map`, keyed by the asset
+/// type string exactly as C++ keys it.
+pub type FeeMap = BTreeMap<String, u64>;
+
+/// The `fee_map` key for a transaction whose source asset is `source`:
+/// `tx_memory_pool::add_tx` stores the source asset type, and from the audit
+/// hard fork on `handle_block_to_main_chain` renames the legacy names
+/// (`ZEPH`, `ZEPHUSD`, `ZEPHRSV`, `ZYIELD`) to the current ones.
+#[must_use]
+pub fn fee_asset_key(source: Asset, hf_version: u8) -> &'static str {
+    if hf_version >= HF_VERSION_AUDIT {
+        source.ticker()
+    } else {
+        source.legacy_ticker()
+    }
+}
+
+/// `fee_map[fee_asset_type] += fee`, wrapping like `uint64_t`.
+pub fn add_fee(fee_map: &mut FeeMap, source: Asset, hf_version: u8, fee: u64) {
+    let entry = fee_map
+        .entry(fee_asset_key(source, hf_version).to_owned())
+        .or_insert(0);
+    *entry = entry.wrapping_add(fee);
+}
+
+/// `rct_signatures.txnFee`: the varint after the RingCT type byte, or zero
+/// for a transaction without RingCT signatures.
+pub fn transaction_fee(tx: &Transaction) -> Result<u64, &'static str> {
+    match tx.rct_base.split_first() {
+        None | Some((&zephyr_primitives::types::rct_type::NULL, _)) => Ok(0),
+        Some((_, rest)) => zephyr_primitives::varint::decode(rest)
+            .map(|(fee, _)| fee)
+            .map_err(|_| "RingCT fee is not a valid varint"),
+    }
+}
+
+/// `get_deterministic_keypair_from_height(height)` secret key: the height in
+/// the low eight little endian bytes.
+fn deterministic_secret(height: u64) -> Option<SecretKey> {
+    let mut bytes = [0_u8; 32];
+    bytes[..8].copy_from_slice(&height.to_le_bytes());
+    SecretKey::from_bytes(bytes).ok()
+}
+
+/// `validate_governance_reward_key`: whether `output_key` is the one time
+/// key `construct_miner_tx` derives for `address` from the deterministic
+/// height keypair at `output_index`. Any parse or derivation failure is a
+/// mismatch, as in C++.
+#[must_use]
+pub fn governance_reward_key_matches(
+    height: u64,
+    address: &str,
+    output_index: u64,
+    output_key: &Hash32,
+) -> bool {
+    let Some(secret) = deterministic_secret(height) else {
+        return false;
+    };
+    let Ok(address) = Address::decode(address) else {
+        return false;
+    };
+    let Ok(derivation) = key_derivation(&address.view, &secret) else {
+        return false;
+    };
+    derive_public_key(&derivation, output_index, &address.spend)
+        .is_ok_and(|key| key.0 == *output_key)
+}
+
+/// The asset type string of a coinbase output.
+fn output_asset(output: &zephyr_primitives::TxOut) -> Option<&[u8]> {
+    match &output.target {
+        TxOutTarget::TaggedKey { asset_type, .. } => Some(asset_type),
+        _ => None,
+    }
+}
+
+fn reward_error<T>(reason: impl Into<String>) -> Result<T, ValidationError> {
+    Err(ValidationError::MinerReward(reason.into()))
+}
+
+/// `Blockchain::validate_miner_transaction` for a block at `height`.
+///
+/// `base_reward` is the `get_block_reward` result for the block (the caller
+/// computes it from the parent `already_generated_coins` and the median
+/// weight) and `fee_map` the per asset fee totals of its transactions. The
+/// rules, in the C++ order:
+///
+/// - the output count is one miner output (two before HF6, and two at the
+///   HF11 fork block) plus one output per non native fee asset,
+/// - the first output is `ZPH` from the audit fork on and `ZEPH` before;
+///   before HF6 the second output is the `ZEPH` governance reward paid to
+///   the governance wallet; at the HF11 fork block the second output is the
+///   `ZPH` unauditable payout to the second governance wallet,
+/// - every extra output pays exactly the fee of its non native asset,
+/// - the native outputs sum to `base_reward - reserve_reward - yield_reward
+///   + fee` (plus the unauditable amount at the fork block), formed in
+///   wrapping `uint64_t` arithmetic like C++ (`ZEPH-CSB-005`),
+/// - from the Djed fork on, no output may pay an asset that paid no fee or
+///   more than its fee.
+///
+/// The output layout checks are skipped for the genesis block, where
+/// `already_generated_coins` is zero. No HF12 rule is applied.
+pub fn validate_miner_reward(
+    tx: &Transaction,
+    height: u64,
+    hf_version: u8,
+    base_reward: u64,
+    fee_map: &FeeMap,
+    network: Network,
+) -> Result<(), ValidationError> {
+    let unique_assets: BTreeSet<&[u8]> = fee_map
+        .keys()
+        .map(String::as_bytes)
+        .filter(|asset| *asset != b"ZEPH" && *asset != b"ZPH")
+        .collect();
+    let fork_block = height == HF_VERSION_V11_FORK_HEIGHT;
+    let base_outputs = if hf_version >= HF_VERSION_V6 && !fork_block {
+        1
+    } else {
+        2
+    };
+    let vout = &tx.prefix.vout;
+    let output_size = vout.len();
+    let expected_output_size = base_outputs + unique_assets.len();
+    // `already_generated_coins != 0` holds for every block but genesis.
+    let generated = height != 0;
+    if generated && output_size != expected_output_size {
+        return reward_error(format!(
+            "coinbase has {output_size} outputs, expected {expected_output_size}"
+        ));
+    }
+
+    let mut money_in_use: BTreeMap<&[u8], u64> = BTreeMap::new();
+    for output in vout {
+        let Some(asset) = output_asset(output) else {
+            return reward_error("coinbase output is not a tagged key output");
+        };
+        let entry = money_in_use.entry(asset).or_insert(0);
+        *entry = entry.wrapping_add(output.amount);
+    }
+    let fee = |asset: &[u8]| {
+        core::str::from_utf8(asset)
+            .ok()
+            .and_then(|asset| fee_map.get(asset))
+            .copied()
+            .unwrap_or(0)
+    };
+    let output_key = |index: usize| match &vout[index].target {
+        TxOutTarget::TaggedKey { key, .. } => *key,
+        _ => [0; 32],
+    };
+
+    if generated {
+        let first = output_asset(&vout[0]).unwrap_or_default();
+        if hf_version >= HF_VERSION_AUDIT {
+            if first != b"ZPH" {
+                return reward_error("first output of a miner tx must be ZPH");
+            }
+            if fork_block {
+                if output_asset(&vout[1]).unwrap_or_default() != b"ZPH" {
+                    return reward_error("second output of a miner tx must be ZPH");
+                }
+                if vout[1].amount != UNAUDITABLE_ZEPH_AMOUNT {
+                    return reward_error(format!(
+                        "unauditable ZEPH amount is {}, expected {UNAUDITABLE_ZEPH_AMOUNT}",
+                        vout[1].amount
+                    ));
+                }
+                if !governance_reward_key_matches(
+                    height,
+                    network.config().governance_wallet_2,
+                    1,
+                    &output_key(1),
+                ) {
+                    return reward_error("governance reward public key incorrect (vout[1])");
+                }
+            }
+        } else if hf_version >= HF_VERSION_V6 {
+            if first != b"ZEPH" {
+                return reward_error("first output of a miner tx must be ZEPH");
+            }
+        } else {
+            let second = output_asset(&vout[1]).unwrap_or_default();
+            if first != b"ZEPH" || second != b"ZEPH" {
+                return reward_error("first and second outputs of a miner tx must be ZEPH");
+            }
+            let governance_reward = zephyr_djed::governance_reward(base_reward);
+            if vout[1].amount != governance_reward {
+                return reward_error(format!(
+                    "governance reward is {}, expected {governance_reward}",
+                    vout[1].amount
+                ));
+            }
+            if !governance_reward_key_matches(
+                height,
+                network.config().governance_wallet,
+                1,
+                &output_key(1),
+            ) {
+                return reward_error("governance reward public key incorrect (vout[1])");
+            }
+        }
+
+        if !unique_assets.is_empty() {
+            for (index, output) in vout.iter().enumerate().skip(base_outputs) {
+                let asset = output_asset(output).unwrap_or_default();
+                if asset == b"ZEPH" || asset == b"ZPH" {
+                    return reward_error(format!(
+                        "native asset not allowed in additional miner output {index}"
+                    ));
+                }
+                if output.amount != fee(asset) {
+                    return reward_error(format!(
+                        "miner fee output {index} pays {}, expected {}",
+                        output.amount,
+                        fee(asset)
+                    ));
+                }
+            }
+        }
+    }
+
+    let reserve_reward = if hf_version >= HF_VERSION_DJED {
+        zephyr_djed::reserve_reward(base_reward, hf_version)
+    } else {
+        0
+    };
+    let yield_reward = if hf_version >= HF_VERSION_V6 {
+        zeph_yield_reward(base_reward)
+    } else {
+        0
+    };
+    // `ZEPH-CSB-005`: the C++ sum is plain `uint64_t` arithmetic and wraps.
+    let miner_share = base_reward
+        .wrapping_sub(reserve_reward)
+        .wrapping_sub(yield_reward);
+    let (native, expected): (&[u8], u64) = if fork_block {
+        (
+            b"ZPH",
+            miner_share
+                .wrapping_add(fee(b"ZPH"))
+                .wrapping_add(UNAUDITABLE_ZEPH_AMOUNT),
+        )
+    } else if hf_version >= HF_VERSION_AUDIT {
+        (b"ZPH", miner_share.wrapping_add(fee(b"ZPH")))
+    } else {
+        (b"ZEPH", miner_share.wrapping_add(fee(b"ZEPH")))
+    };
+    let paid = money_in_use.get(native).copied().unwrap_or(0);
+    if paid != expected {
+        return reward_error(format!(
+            "coinbase pays {paid} {}, expected {expected}",
+            String::from_utf8_lossy(native)
+        ));
+    }
+
+    if hf_version >= HF_VERSION_DJED {
+        for (asset, amount) in &money_in_use {
+            if *asset == b"ZEPH" || *asset == b"ZPH" {
+                continue;
+            }
+            if !unique_assets.contains(asset) {
+                return reward_error(format!(
+                    "coinbase pays {} without a fee in that asset",
+                    String::from_utf8_lossy(asset)
+                ));
+            }
+            if *amount > fee(asset) {
+                return reward_error(format!(
+                    "coinbase pays {amount} {}, more than the {} in fees",
+                    String::from_utf8_lossy(asset),
+                    fee(asset)
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Running conversion tallies, mirroring the C++ per block accumulators.

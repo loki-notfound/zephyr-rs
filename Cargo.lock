@@ -29,6 +29,12 @@ dependencies = [
 
 [[package]]
 name = "bitflags"
+version = "1.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bef38d45163c2f1dde094a7dfd33ccf595c92905c8f8f4fdc18d06fb1037718a"
+
+[[package]]
+name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
@@ -73,6 +79,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "cc"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "53b4e5299ae8fd0d9e848f3efafd5b4feed729b8c731df9d62375cb1efdc3f4e"
+dependencies = [
+ "find-msvc-tools",
+ "shlex",
+]
+
+[[package]]
 name = "cfg-if"
 version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -93,6 +109,15 @@ dependencies = [
  "cfg-if",
  "cpufeatures 0.3.1",
  "rand_core 0.10.1",
+]
+
+[[package]]
+name = "cmake"
+version = "0.1.58"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c0f78a02292a74a88ac736019ab962ece0bc380e3f977bf72e376c5d78ff0678"
+dependencies = [
+ "cc",
 ]
 
 [[package]]
@@ -147,7 +172,7 @@ dependencies = [
  "cuprate-hex",
  "paste",
  "ref-cast",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -155,7 +180,7 @@ name = "cuprate-fixed-bytes"
 version = "0.1.0"
 dependencies = [
  "bytes",
- "thiserror",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -174,11 +199,11 @@ dependencies = [
 name = "cuprate-levin"
 version = "0.1.0"
 dependencies = [
- "bitflags",
+ "bitflags 2.13.2",
  "bytes",
  "cfg-if",
  "cuprate-helper",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio-util",
 ]
 
@@ -255,6 +280,12 @@ name = "fiat-crypto"
 version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
+
+[[package]]
+name = "find-msvc-tools"
+version = "0.1.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
 
 [[package]]
 name = "fnv"
@@ -437,7 +468,7 @@ dependencies = [
  "monero-primitives",
  "rand_core 0.6.4",
  "std-shims",
- "thiserror",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
@@ -466,7 +497,7 @@ dependencies = [
  "rand_core 0.6.4",
  "std-shims",
  "subtle",
- "thiserror",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
@@ -502,7 +533,7 @@ dependencies = [
  "monero-ed25519",
  "monero-io",
  "std-shims",
- "thiserror",
+ "thiserror 2.0.21",
  "zeroize",
 ]
 
@@ -595,7 +626,7 @@ checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
 dependencies = [
  "bit-set",
  "bit-vec",
- "bitflags",
+ "bitflags 2.13.2",
  "chacha20",
  "core_detect",
  "num-traits",
@@ -694,6 +725,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "randomx-rs"
+version = "1.4.1"
+source = "git+https://github.com/Cuprate/randomx-rs.git?rev=76c2385#76c2385771ca5aca941e0991ebd822e6edb8d94d"
+dependencies = [
+ "bitflags 1.3.2",
+ "cc",
+ "cmake",
+ "libc",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "redb"
 version = "2.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -743,7 +786,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
 dependencies = [
- "bitflags",
+ "bitflags 2.13.2",
  "errno",
  "libc",
  "linux-raw-sys",
@@ -839,6 +882,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "shlex"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
 name = "signal-hook"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -918,11 +967,31 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b6aaf5339b578ea85b50e080feb250a3e8ae8cfcdff9a461c9ec2904bc923f52"
+dependencies = [
+ "thiserror-impl 1.0.69",
+]
+
+[[package]]
+name = "thiserror"
 version = "2.0.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
 dependencies = [
- "thiserror-impl",
+ "thiserror-impl 2.0.21",
+]
+
+[[package]]
+name = "thiserror-impl"
+version = "1.0.69"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4fee6c4efc90059e10f81e6d42c60a18f76588c3d74cb83a0b242a2b6c7504c1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1063,7 +1132,7 @@ dependencies = [
  "serde_json",
  "sha3",
  "subtle",
- "thiserror",
+ "thiserror 2.0.21",
  "zephyr-primitives",
  "zeroize",
 ]
@@ -1076,7 +1145,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "sha3",
- "thiserror",
+ "thiserror 2.0.21",
  "zephyr-crypto",
  "zephyr-djed",
  "zephyr-node",
@@ -1092,7 +1161,7 @@ dependencies = [
  "proptest",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.21",
  "zephyr-oracle",
  "zephyr-primitives",
 ]
@@ -1118,13 +1187,14 @@ dependencies = [
  "redb",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.21",
  "tokio-util",
  "zephyr-crypto",
  "zephyr-diff-oracle",
  "zephyr-djed",
  "zephyr-http",
  "zephyr-oracle",
+ "zephyr-pow",
  "zephyr-primitives",
  "zephyr-wallet",
 ]
@@ -1136,8 +1206,18 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "thiserror",
+ "thiserror 2.0.21",
  "zephyr-crypto",
+ "zephyr-primitives",
+]
+
+[[package]]
+name = "zephyr-pow"
+version = "0.1.0"
+dependencies = [
+ "randomx-rs",
+ "serde_json",
+ "thiserror 2.0.21",
  "zephyr-primitives",
 ]
 
@@ -1158,7 +1238,7 @@ dependencies = [
  "rand_distr",
  "serde",
  "serde_json",
- "thiserror",
+ "thiserror 2.0.21",
  "zephyr-crypto",
  "zephyr-djed",
  "zephyr-oracle",
@@ -1176,7 +1256,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
- "thiserror",
+ "thiserror 2.0.21",
  "zephyr-crypto",
  "zephyr-djed",
  "zephyr-http",

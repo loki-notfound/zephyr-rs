@@ -1,0 +1,26 @@
+[package]
+name = "zephyr-pow"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Isolated RandomX proof of work verification for Zephyr, wrapping Cuprate/randomx-rs"
+
+# This is the only workspace crate that links C++ code: the RandomX reference
+# implementation, built by `randomx-rs` from the bundled tevador/RandomX
+# sources at commit 102f8acf, the same commit `zephyrd` pins as
+# `external/randomx`. The crate itself keeps `#![forbid(unsafe_code)]`; all
+# FFI lives inside `randomx-rs`.
+
+[dependencies]
+randomx-rs.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+zephyr-primitives.workspace = true
+
+[lints]
+workspace = true

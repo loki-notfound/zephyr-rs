@@ -10,6 +10,7 @@ members = [
     "crates/zephyr-node",
     "crates/zephyr-wallet-rpc",
     "crates/zephyr-diff-oracle",
+    "crates/zephyr-pow",
 ]
 
 [workspace.package]
@@ -30,12 +31,16 @@ zephyr-http = { path = "crates/zephyr-http" }
 zephyr-node = { path = "crates/zephyr-node" }
 zephyr-wallet-rpc = { path = "crates/zephyr-wallet-rpc" }
 zephyr-diff-oracle = { path = "crates/zephyr-diff-oracle" }
+zephyr-pow = { path = "crates/zephyr-pow" }
 
 # Cuprate's battle tested Epee binary codec and Levin framing. These are path
 # dependencies into the read-only reference tree so the wire format is never
 # reimplemented by hand.
 cuprate-epee-encoding = { path = "../reference/cuprate/net/epee-encoding" }
 cuprate-levin = { path = "../reference/cuprate/net/levin" }
+# RandomX bindings at the exact revision Cuprate pins
+# (`../reference/cuprate/Cargo.toml`). Only `crates/zephyr-pow` uses it.
+randomx-rs = { git = "https://github.com/Cuprate/randomx-rs.git", rev = "76c2385", default-features = false }
 
 bytes = "1"
 curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "precomputed-tables"] }
@@ -90,4 +95,10 @@ opt-level = 3
 [profile.dev.package.sha3]
 opt-level = 3
 [profile.dev.package.keccak]
+opt-level = 3
+# `randomx-rs` builds RandomX with CMake in the Debug configuration when its
+# own opt-level is zero, which makes the 256 MiB light cache take tens of
+# seconds to initialise. An optimised build script profile keeps
+# `cargo test -p zephyr-pow` and the `randomx` node tests fast.
+[profile.dev.package.randomx-rs]
 opt-level = 3

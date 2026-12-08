@@ -311,11 +311,7 @@ pub fn next_difficulty_for_store(
     if chain_height == 0 {
         return Ok(1);
     }
-    let count = if hf_version <= 1 {
-        DIFFICULTY_BLOCKS_COUNT
-    } else {
-        DIFFICULTY_BLOCKS_COUNT_V2
-    };
+    let count = difficulty_blocks_count(hf_version);
     let offset = difficulty_window_start(chain_height, count);
     if offset >= chain_height {
         return Ok(1);
@@ -326,11 +322,38 @@ pub fn next_difficulty_for_store(
         .iter()
         .map(|meta| meta.cumulative_difficulty)
         .collect();
-    Ok(if hf_version <= 1 {
-        next_difficulty_v1(&timestamps, &cumulative, DIFFICULTY_TARGET_V2)
+    Ok(next_difficulty_for_window(
+        &timestamps,
+        &cumulative,
+        hf_version,
+    ))
+}
+
+/// Number of blocks in the retarget window for a block of `hf_version`.
+#[must_use]
+pub fn difficulty_blocks_count(hf_version: u8) -> usize {
+    if hf_version <= 1 {
+        DIFFICULTY_BLOCKS_COUNT
     } else {
-        next_difficulty(&timestamps, &cumulative, DIFFICULTY_TARGET_V2)
-    })
+        DIFFICULTY_BLOCKS_COUNT_V2
+    }
+}
+
+/// The retarget for a block of `hf_version` from its window of timestamps
+/// and cumulative difficulties, oldest first: [`next_difficulty_v1`] for
+/// version 1 and the LWMA [`next_difficulty`] afterwards. Shared by the
+/// stored chain and by alternative chains during a reorganisation.
+#[must_use]
+pub fn next_difficulty_for_window(
+    timestamps: &[u64],
+    cumulative_difficulties: &[u128],
+    hf_version: u8,
+) -> u64 {
+    if hf_version <= 1 {
+        next_difficulty_v1(timestamps, cumulative_difficulties, DIFFICULTY_TARGET_V2)
+    } else {
+        next_difficulty(timestamps, cumulative_difficulties, DIFFICULTY_TARGET_V2)
+    }
 }
 
 /// First height of the retarget window for a chain of `chain_height`

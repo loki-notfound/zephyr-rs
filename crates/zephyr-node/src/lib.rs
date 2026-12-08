@@ -12,6 +12,7 @@
 
 pub mod difficulty;
 pub mod p2p;
+pub mod pow;
 pub mod rpc;
 pub mod storage;
 pub mod validator;
@@ -22,9 +23,10 @@ pub use storage::{
     ReserveSnapshot,
 };
 pub use validator::{
-    block_id_from_parts, block_reward, build_reserve_snapshot, median_timestamp,
-    next_generated_coins, BlockRewards, BlockValidator, ChainLink, FixedDifficultyVerifier,
-    LedgerView, PowVerifier, PricingRecordSource, ReserveDelta, SharedPowVerifier,
-    TxClassification, TxOutcome, ValidationContext, ValidationError, ValidatorConfig,
-    BLOCK_FUTURE_TIME_LIMIT, RING_SIZE, TIMESTAMP_CHECK_WINDOW,
+    add_fee, block_id_from_parts, block_reward, build_reserve_snapshot, fee_asset_key,
+    governance_reward_key_matches, median_timestamp, next_generated_coins, transaction_fee,
+    validate_miner_reward, BlockRewards, BlockValidator, ChainLink, FeeMap,
+    FixedDifficultyVerifier, LedgerView, PowVerifier, PricingRecordSource, ReserveDelta,
+    SharedPowVerifier, TxClassification, TxOutcome, ValidationContext, ValidationError,
+    ValidatorConfig, BLOCK_FUTURE_TIME_LIMIT, RING_SIZE, TIMESTAMP_CHECK_WINDOW,
 };

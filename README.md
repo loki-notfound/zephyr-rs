@@ -17,16 +17,35 @@ Clean-room Rust implementation of Zephyr Protocol (`zephyrd-rs` and
 | `zephyr-node` | `redb` storage, consensus replay, native Levin P2P shadow sync, restricted JSON-RPC, and the `zephyrd-rs` binary |
 | `zephyr-wallet-rpc` | C++ `zephyrd` daemon client and the drop-in `zephyr-wallet-rpc` JSON-RPC binary |
 | `zephyr-diff-oracle` | Golden vector loader, differential assertion helpers, optional live RPC comparison |
+| `zephyr-pow` | Isolated RandomX proof of work: `rx_seedheight`, `check_hash`, a bounded two seed light mode VM cache, and `RandomXPowVerifier`, wrapping `Cuprate/randomx-rs` (the only crate that links C++) |
 
 ## Node binary
 
-`cargo build --release -p zephyr-node` produces `target/release/zephyrd-rs`.
+`cargo build --release -p zephyr-node` produces `target/release/zephyrd-rs`,
+a pure Rust binary that does not verify proof of work. For a node that syncs
+trustlessly from untrusted peers, build it with RandomX:
 
 ```sh
+cargo build --release -p zephyr-node --features randomx
 zephyrd-rs --network mainnet --data-dir ./zephyr-data \
     --add-exclusive-node 127.0.0.1:17766 \
     --rpc-bind-ip 127.0.0.1 --rpc-bind-port 17767
 ```
+
+With `--features randomx` (which implies `pow-verify`) and no
+`--fixed-difficulty`, `zephyrd-rs` installs `RandomXPowVerifier` into every
+`LevinClient`: each synced block is hashed with RandomX in light mode (256 MiB
+per seed, at most two seeds cached, no 2 GiB dataset), keyed by the id of the
+block at `rx_seedheight(height)`, and checked against the LWMA retarget with
+the 256 bit `check_hash`. The candidate blocks of a reorganisation are checked
+the same way, with seeds resolved on the candidate chain, before any local
+block is popped. `get_info` then reports `untrusted: false`. On a test network
+`--fixed-difficulty 1` installs the structural `FixedDifficultyVerifier`
+instead (every hash meets difficulty one, so the chain stays
+`untrusted: true`); a larger fixed difficulty is checked with real RandomX.
+The RandomX sources built by `randomx-rs` are tevador/RandomX commit
+`102f8acf`, the commit `zephyrd` pins as `external/randomx`. Building it needs
+CMake and a C++ compiler.
 
 The P2P layer reuses `cuprate-levin` and `cuprate-epee-encoding` from
 `../reference/cuprate` for Levin framing, fragmentation, size limits, and Epee
@@ -36,14 +55,15 @@ field for field from `p2p_protocol_defs.h` and
 `COMMAND_HANDSHAKE`, `NOTIFY_REQUEST_CHAIN`, and `NOTIFY_REQUEST_GET_OBJECTS`,
 checks each block id, parent link, and transaction hash, runs the full
 production `BlockValidator` (RingCT semantics, ring member resolution, CLSAG,
-key image double spends, Djed pricing and reserve rules), and commits the
+key image double spends, Djed pricing and reserve rules, and the full
+`validate_miner_transaction` coinbase reward rules), and commits the
 blocks with their output index, spent key images, and reserve snapshots into
 `redb`. A heavier peer chain that forks below the local tip is adopted by
 popping to the common ancestor; a failed fork restores the original chain.
 `COMMAND_TIMED_SYNC` and `COMMAND_PING` are available to the caller. An empty
 store is seeded with the network genesis block before the first request,
 because the peer validates that the sparse chain history ends at genesis.
-Proof of work is not verified without a RandomX backend, so `get_info`
+Without the `randomx` feature proof of work is not verified, so `get_info`
 reports `untrusted: true`.
 
 The restricted RPC server answers `GET`/`POST /get_info`, `/getinfo`,
@@ -107,8 +127,15 @@ Set `ZEPHYR_REF_RPC_URL` to enable the optional live comparison test in
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy -p zephyr-node --all-targets --features randomx -- -D warnings
 cargo test --workspace
+cargo test -p zephyr-pow
+cargo test -p zephyr-node --features randomx
+cargo build --release -p zephyr-node --features randomx
 ```
 
-All pure-Rust crates forbid unsafe code. Storage uses `redb` 2.6.4. RandomX FFI
-is intentionally absent and is reserved for a dedicated feature-gated crate.
+Every crate, `zephyr-pow` included, forbids unsafe code. Storage uses `redb`
+2.6.4. The only C++ in the workspace is RandomX, built inside
+`randomx-rs` and reached only through `crates/zephyr-pow`; `zephyr-node`
+depends on it only behind its optional `randomx` feature, so the nine other
+crates and a default `zephyr-node` build stay pure Rust.
