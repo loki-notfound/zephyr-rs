@@ -13,8 +13,37 @@ Clean-room Rust implementation of Zephyr Protocol (`zephyrd-rs` and
 | `zephyr-djed` | Reserve ratio, 24 hour moving averages, conversion and fee math, HF1 to HF11 rules |
 | `zephyr-crypto` | CryptoNote key derivation, subaddresses, view tags, base58 addresses |
 | `zephyr-wallet` | Multi-asset output scanning, balances, reorg rollback |
-| `zephyr-node` | Pure Rust `redb` storage and a restricted read-only JSON-RPC surface |
+| `zephyr-node` | `redb` storage, consensus replay, native Levin P2P shadow sync, restricted JSON-RPC, and the `zephyrd-rs` binary |
 | `zephyr-diff-oracle` | Golden vector loader, differential assertion helpers, optional live RPC comparison |
+
+## Node binary
+
+`cargo build --release -p zephyr-node` produces `target/release/zephyrd-rs`.
+
+```sh
+zephyrd-rs --network mainnet --data-dir ./zephyr-data \
+    --add-exclusive-node 127.0.0.1:17766 \
+    --rpc-bind-ip 127.0.0.1 --rpc-bind-port 17767
+```
+
+The P2P layer reuses `cuprate-levin` and `cuprate-epee-encoding` from
+`../reference/cuprate` for Levin framing, fragmentation, size limits, and Epee
+binary encoding. Only the Zephyr message bodies are defined locally, copied
+field for field from `p2p_protocol_defs.h` and
+`cryptonote_protocol_defs.h`. A shadow sync round performs
+`COMMAND_HANDSHAKE`, `NOTIFY_REQUEST_CHAIN`, and `NOTIFY_REQUEST_GET_OBJECTS`,
+checks each block id, parent link, and transaction hash, and commits the blocks
+into `redb`. `COMMAND_TIMED_SYNC` and `COMMAND_PING` are available to the
+caller. The store must contain the genesis block before the first request,
+because the peer validates that the sparse chain history ends at genesis.
+
+The restricted RPC server answers `GET`/`POST /get_info`, `/getinfo`,
+`/get_height`, `/getheight`, and `POST /json_rpc` with `get_info`,
+`get_last_block_header`, `get_block_header_by_height`, `get_reserve_info`, and
+`hard_fork_info`. Field names and restricted value conventions match
+`core_rpc_server.cpp`. Any other JSON-RPC method returns
+`-32601 Method not found`.
+
 
 ## Differential oracle
 

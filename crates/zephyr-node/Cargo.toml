@@ -17,10 +17,14 @@ std = ["zephyr-djed/std", "zephyr-oracle/std", "zephyr-primitives/std"]
 pow-verify = []
 
 [dependencies]
+bytes.workspace = true
+cuprate-epee-encoding.workspace = true
+cuprate-levin.workspace = true
 redb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+tokio-util.workspace = true
 zephyr-djed.workspace = true
 zephyr-oracle.workspace = true
 zephyr-primitives.workspace = true
@@ -30,3 +34,7 @@ zephyr-diff-oracle.workspace = true
 
 [lints]
 workspace = true
+
+[[bin]]
+name = "zephyrd-rs"
+path = "src/main.rs"

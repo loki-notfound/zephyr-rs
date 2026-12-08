@@ -1,5 +1,5 @@
 use serde_json::json;
-use zephyr_node::NodeStore;
+use zephyr_node::{BlockRecord, NodeStore};
 use zephyr_primitives::Network;
 
 fn store() -> NodeStore {
@@ -34,29 +34,39 @@ fn block_and_transaction_storage_roundtrip() {
 fn restricted_rpc_serves_known_methods() {
     let store = store();
     let hash = [0x11; 32];
-    store
-        .put_block(
-            3,
-            hash,
-            &[0xde, 0xad],
-            Some(r#"{"height":3,"hash":"1111"}"#),
-            Some(r#"{"height":3}"#),
-        )
-        .unwrap();
-    store.set_tip(3, hash).unwrap();
+    let mut record = BlockRecord::new(3, hash);
+    record.header_blob = vec![0x01, 0x02];
+    record.block_blob = Some(vec![0xde, 0xad]);
+    record.header_json = Some(r#"{"height":3,"hash":"1111"}"#.to_owned());
+    record.block_json = Some(r#"{"height":3}"#.to_owned());
+    record.timestamp = 1_700_000_000;
+    record.major_version = 11;
+    record.minor_version = 11;
+    record.cumulative_difficulty = 4;
+    record.difficulty = 1;
+    record.reward = 500_000;
+    record.block_weight = 2;
+    store.commit_block(&record).unwrap();
     store.put_transaction(&[0x22; 32], &[0xbe, 0xef]).unwrap();
     store
         .set_reserve_info(r#"{"status":"OK","reserve_ratio":"5.0"}"#)
         .unwrap();
 
     let info = store.handle_rpc("get_info", &json!({})).unwrap();
-    assert_eq!(info["height"], 3);
+    assert_eq!(
+        info["height"], 4,
+        "the RPC reports chain height, tip plus one"
+    );
     assert_eq!(info["nettype"], "mainnet");
+    assert_eq!(info["restricted"], true);
 
     let header = store
         .handle_rpc("get_block_header_by_height", &json!({"height": 3}))
         .unwrap();
-    assert_eq!(header["header"]["height"], 3);
+    assert_eq!(header["block_header"]["height"], 3);
+
+    let height = store.handle_rpc("get_height", &json!({})).unwrap();
+    assert_eq!(height["height"], 4);
 
     let block = store
         .handle_rpc("get_block", &json!({"height": 3}))

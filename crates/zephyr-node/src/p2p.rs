@@ -1,0 +1,1479 @@
+//! Native Zephyr Levin P2P client.
+//!
+//! The framing, fragmentation, size limits, and Epee binary encoding are
+//! reused from the Cuprate reference crates (`cuprate-levin` and
+//! `cuprate-epee-encoding`) instead of being reimplemented. This module only
+//! supplies the Zephyr message bodies, which are copied field for field from
+//! `../reference/zephyr/src/p2p/p2p_protocol_defs.h` and
+//! `../reference/zephyr/src/cryptonote_protocol/cryptonote_protocol_defs.h`.
+//!
+//! The client speaks the same subset as `zephyrd`:
+//!
+//! - `COMMAND_HANDSHAKE` (1001), `COMMAND_TIMED_SYNC` (1002), `COMMAND_PING`
+//!   (1003),
+//! - `NOTIFY_REQUEST_CHAIN` (2006) and `NOTIFY_RESPONSE_CHAIN_ENTRY` (2007),
+//! - `NOTIFY_REQUEST_GET_OBJECTS` (2003) and `NOTIFY_RESPONSE_GET_OBJECTS`
+//!   (2004),
+//! - `NOTIFY_NEW_BLOCK` (2001) and `NOTIFY_NEW_TRANSACTIONS` (2002), which are
+//!   accepted and handed to the caller but never generated.
+//!
+//! `BlockCompleteEntry` keeps Zephyr's transaction blobs (`tx_blob`s) rather
+//! than Cuprate's Monero oriented `TransactionBlobs` split, because Zephyr
+//! always answers unpruned object requests with the plain blob vector branch
+//! of `block_complete_entry`.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::{Buf, BufMut, Bytes, BytesMut};
+use cuprate_epee_encoding::{
+    epee_object, from_bytes, to_bytes, EpeeValue, EpeeValueLimits, Marker,
+};
+use cuprate_levin::header::{Flags, HEADER_SIZE};
+use cuprate_levin::{
+    BucketBuilder, BucketError, LevinBody, LevinCommand, LevinMessage, LevinMessageCodec,
+    MessageType, Protocol,
+};
+use thiserror::Error;
+use tokio_util::codec::{Decoder, Encoder};
+use zephyr_primitives::{Block, Network, Transaction};
+
+use crate::difficulty::{next_difficulty, DIFFICULTY_TARGET_V2, DIFFICULTY_WINDOW_V2};
+use crate::storage::{to_hex, BlockRecord, Hash32, NodeError, NodeStore};
+
+/// `COMMAND_HANDSHAKE` from `p2p_protocol_defs.h`.
+pub const COMMAND_HANDSHAKE_ID: u32 = 1001;
+/// `COMMAND_TIMED_SYNC`.
+pub const COMMAND_TIMED_SYNC_ID: u32 = 1002;
+/// `COMMAND_PING`.
+pub const COMMAND_PING_ID: u32 = 1003;
+/// `COMMAND_REQUEST_SUPPORT_FLAGS`.
+pub const COMMAND_REQUEST_SUPPORT_FLAGS_ID: u32 = 1007;
+/// `NOTIFY_NEW_BLOCK`.
+pub const NOTIFY_NEW_BLOCK_ID: u32 = 2001;
+/// `NOTIFY_NEW_TRANSACTIONS`.
+pub const NOTIFY_NEW_TRANSACTIONS_ID: u32 = 2002;
+/// `NOTIFY_REQUEST_GET_OBJECTS`.
+pub const NOTIFY_REQUEST_GET_OBJECTS_ID: u32 = 2003;
+/// `NOTIFY_RESPONSE_GET_OBJECTS`.
+pub const NOTIFY_RESPONSE_GET_OBJECTS_ID: u32 = 2004;
+/// `NOTIFY_REQUEST_CHAIN`.
+pub const NOTIFY_REQUEST_CHAIN_ID: u32 = 2006;
+/// `NOTIFY_RESPONSE_CHAIN_ENTRY`.
+pub const NOTIFY_RESPONSE_CHAIN_ENTRY_ID: u32 = 2007;
+/// `NOTIFY_NEW_FLUFFY_BLOCK`.
+pub const NOTIFY_NEW_FLUFFY_BLOCK_ID: u32 = 2008;
+/// `NOTIFY_REQUEST_FLUFFY_MISSING_TX`.
+pub const NOTIFY_REQUEST_FLUFFY_MISSING_TX_ID: u32 = 2009;
+/// `NOTIFY_GET_TXPOOL_COMPLEMENT`.
+pub const NOTIFY_GET_TXPOOL_COMPLEMENT_ID: u32 = 2010;
+
+/// Levin signature used by both Zephyr and Monero, `LEVIN_SIGNATURE`.
+const LEVIN_SIGNATURE: u64 = 0x0101010101012101;
+/// Levin protocol version, `LEVIN_PROTOCOL_VER_1`.
+const LEVIN_PROTOCOL_VERSION: u32 = 1;
+/// Maximum bucket size after the handshake, 100 MB.
+const MAX_PACKET_SIZE: u64 = 100_000_000;
+/// Support flags this client advertises. Zero means no fluffy block support,
+/// which is accurate: the client only performs full block shadow sync.
+pub const LOCAL_SUPPORT_FLAGS: u32 = 0;
+
+/// The Zephyr Levin protocol configuration.
+///
+/// Zephyr inherits the Monero Levin signature and version 1 verbatim; the
+/// signature is set explicitly so a change in the Cuprate default can never
+/// silently alter the wire format.
+#[must_use]
+pub fn zephyr_protocol() -> Protocol {
+    Protocol {
+        version: LEVIN_PROTOCOL_VERSION,
+        signature: LEVIN_SIGNATURE,
+        ..Protocol::default()
+    }
+}
+
+/// Errors returned by the P2P client.
+#[derive(Debug, Error)]
+pub enum P2pError {
+    /// A socket operation failed.
+    #[error("p2p io error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Levin framing rejected the peer bytes.
+    #[error("levin framing error: {0}")]
+    Levin(#[from] BucketError),
+    /// A body could not be encoded or decoded.
+    #[error("epee codec error: {0}")]
+    Epee(String),
+    /// The peer answered with a different network identifier.
+    #[error("peer is on another network")]
+    WrongNetwork,
+    /// The peer closed the connection mid request.
+    #[error("peer closed the connection")]
+    Closed,
+    /// The peer sent a message the client does not expect right now.
+    #[error("unexpected peer message: {0}")]
+    UnexpectedMessage(String),
+    /// The store has no genesis block, so chain sync cannot start.
+    #[error("the store has no genesis block; import height 0 before syncing")]
+    ChainSeedMissing,
+    /// The peer chain response was inconsistent.
+    #[error("invalid chain response: {0}")]
+    InvalidChain(String),
+    /// A block body was structurally invalid.
+    #[error("invalid block at height {height}: {reason}")]
+    InvalidBlock {
+        /// Height being processed.
+        height: u64,
+        /// Reason reported by the decoder.
+        reason: String,
+    },
+    /// The peer pruned a block the client asked to receive in full.
+    #[error("peer returned a pruned block")]
+    PrunedBlock,
+    /// The local store rejected a block.
+    #[error("storage error: {0}")]
+    Store(#[from] NodeError),
+}
+
+fn bucket_body_error(error: cuprate_epee_encoding::Error) -> BucketError {
+    BucketError::BodyDecodingError(Box::new(error))
+}
+/// A list of 32 byte hashes packed into one Epee blob.
+///
+/// The C++ `KV_SERIALIZE_CONTAINER_POD_AS_BLOB` macro concatenates the raw
+/// little endian elements into a single string value, so the whole vector
+/// travels as one blob rather than as a sequence of per element strings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HashList(pub Vec<Hash32>);
+
+impl From<Vec<Hash32>> for HashList {
+    fn from(value: Vec<Hash32>) -> Self {
+        Self(value)
+    }
+}
+
+impl EpeeValue for HashList {
+    const MARKER: Marker = Marker {
+        inner_marker: cuprate_epee_encoding::InnerMarker::String,
+        is_seq: false,
+    };
+    fn read<B: Buf>(
+        r: &mut B,
+        marker: &Marker,
+        _: EpeeValueLimits,
+    ) -> cuprate_epee_encoding::Result<Self> {
+        let bytes = Vec::<u8>::read(r, marker, EpeeValueLimits::default())?;
+        if bytes.len() % 32 != 0 {
+            return Err(cuprate_epee_encoding::Error::Format(
+                "hash blob length is not a multiple of 32",
+            ));
+        }
+        Ok(Self(
+            bytes
+                .chunks_exact(32)
+                .map(|chunk| {
+                    let mut hash = [0_u8; 32];
+                    hash.copy_from_slice(chunk);
+                    hash
+                })
+                .collect(),
+        ))
+    }
+
+    fn epee_default_value() -> Option<Self> {
+        Some(Self::default())
+    }
+
+    fn should_write(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    fn write<B: BufMut>(self, w: &mut B) -> cuprate_epee_encoding::Result<()> {
+        let mut bytes = Vec::with_capacity(self.0.len() * 32);
+        for hash in self.0 {
+            bytes.extend_from_slice(&hash);
+        }
+        cuprate_epee_encoding::write_bytes(bytes, w)
+    }
+}
+
+/// A list of 64 bit weights packed into one Epee blob.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct U64List(pub Vec<u64>);
+
+impl EpeeValue for U64List {
+    const MARKER: Marker = Marker {
+        inner_marker: cuprate_epee_encoding::InnerMarker::String,
+        is_seq: false,
+    };
+
+    fn read<B: Buf>(
+        r: &mut B,
+        marker: &Marker,
+        _: EpeeValueLimits,
+    ) -> cuprate_epee_encoding::Result<Self> {
+        let bytes = Vec::<u8>::read(r, marker, EpeeValueLimits::default())?;
+        if bytes.len() % 8 != 0 {
+            return Err(cuprate_epee_encoding::Error::Format(
+                "weight blob length is not a multiple of 8",
+            ));
+        }
+        Ok(Self(
+            bytes
+                .chunks_exact(8)
+                .map(|chunk| {
+                    let mut raw = [0_u8; 8];
+                    raw.copy_from_slice(chunk);
+                    u64::from_le_bytes(raw)
+                })
+                .collect(),
+        ))
+    }
+
+    fn epee_default_value() -> Option<Self> {
+        Some(Self::default())
+    }
+
+    fn should_write(&self) -> bool {
+        !self.0.is_empty()
+    }
+
+    fn write<B: BufMut>(self, w: &mut B) -> cuprate_epee_encoding::Result<()> {
+        let mut bytes = Vec::with_capacity(self.0.len() * 8);
+        for value in self.0 {
+            bytes.extend_from_slice(&value.to_le_bytes());
+        }
+        cuprate_epee_encoding::write_bytes(bytes, w)
+    }
+}
+
+/// The Zephyr Levin command set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ZephyrCommand {
+    /// `COMMAND_HANDSHAKE`, 1001.
+    Handshake,
+    /// `COMMAND_TIMED_SYNC`, 1002.
+    TimedSync,
+    /// `COMMAND_PING`, 1003.
+    Ping,
+    /// `COMMAND_REQUEST_SUPPORT_FLAGS`, 1007.
+    RequestSupportFlags,
+    /// `NOTIFY_NEW_BLOCK`, 2001.
+    NewBlock,
+    /// `NOTIFY_NEW_TRANSACTIONS`, 2002.
+    NewTransactions,
+    /// `NOTIFY_REQUEST_GET_OBJECTS`, 2003.
+    RequestGetObjects,
+    /// `NOTIFY_RESPONSE_GET_OBJECTS`, 2004.
+    ResponseGetObjects,
+    /// `NOTIFY_REQUEST_CHAIN`, 2006.
+    RequestChain,
+    /// `NOTIFY_RESPONSE_CHAIN_ENTRY`, 2007.
+    ResponseChainEntry,
+    /// `NOTIFY_NEW_FLUFFY_BLOCK`, 2008.
+    NewFluffyBlock,
+    /// `NOTIFY_REQUEST_FLUFFY_MISSING_TX`, 2009.
+    RequestFluffyMissingTx,
+    /// `NOTIFY_GET_TXPOOL_COMPLEMENT`, 2010.
+    GetTxPoolComplement,
+    /// Any other command id.
+    Unknown(u32),
+}
+
+impl From<u32> for ZephyrCommand {
+    fn from(value: u32) -> Self {
+        match value {
+            COMMAND_HANDSHAKE_ID => Self::Handshake,
+            COMMAND_TIMED_SYNC_ID => Self::TimedSync,
+            COMMAND_PING_ID => Self::Ping,
+            COMMAND_REQUEST_SUPPORT_FLAGS_ID => Self::RequestSupportFlags,
+            NOTIFY_NEW_BLOCK_ID => Self::NewBlock,
+            NOTIFY_NEW_TRANSACTIONS_ID => Self::NewTransactions,
+            NOTIFY_REQUEST_GET_OBJECTS_ID => Self::RequestGetObjects,
+            NOTIFY_RESPONSE_GET_OBJECTS_ID => Self::ResponseGetObjects,
+            NOTIFY_REQUEST_CHAIN_ID => Self::RequestChain,
+            NOTIFY_RESPONSE_CHAIN_ENTRY_ID => Self::ResponseChainEntry,
+            NOTIFY_NEW_FLUFFY_BLOCK_ID => Self::NewFluffyBlock,
+            NOTIFY_REQUEST_FLUFFY_MISSING_TX_ID => Self::RequestFluffyMissingTx,
+            NOTIFY_GET_TXPOOL_COMPLEMENT_ID => Self::GetTxPoolComplement,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+impl From<ZephyrCommand> for u32 {
+    fn from(value: ZephyrCommand) -> Self {
+        match value {
+            ZephyrCommand::Handshake => COMMAND_HANDSHAKE_ID,
+            ZephyrCommand::TimedSync => COMMAND_TIMED_SYNC_ID,
+            ZephyrCommand::Ping => COMMAND_PING_ID,
+            ZephyrCommand::RequestSupportFlags => COMMAND_REQUEST_SUPPORT_FLAGS_ID,
+            ZephyrCommand::NewBlock => NOTIFY_NEW_BLOCK_ID,
+            ZephyrCommand::NewTransactions => NOTIFY_NEW_TRANSACTIONS_ID,
+            ZephyrCommand::RequestGetObjects => NOTIFY_REQUEST_GET_OBJECTS_ID,
+            ZephyrCommand::ResponseGetObjects => NOTIFY_RESPONSE_GET_OBJECTS_ID,
+            ZephyrCommand::RequestChain => NOTIFY_REQUEST_CHAIN_ID,
+            ZephyrCommand::ResponseChainEntry => NOTIFY_RESPONSE_CHAIN_ENTRY_ID,
+            ZephyrCommand::NewFluffyBlock => NOTIFY_NEW_FLUFFY_BLOCK_ID,
+            ZephyrCommand::RequestFluffyMissingTx => NOTIFY_REQUEST_FLUFFY_MISSING_TX_ID,
+            ZephyrCommand::GetTxPoolComplement => NOTIFY_GET_TXPOOL_COMPLEMENT_ID,
+            ZephyrCommand::Unknown(id) => id,
+        }
+    }
+}
+
+impl LevinCommand for ZephyrCommand {
+    fn bucket_size_limit(&self) -> u64 {
+        MAX_PACKET_SIZE
+    }
+
+    fn is_handshake(&self) -> bool {
+        matches!(self, Self::Handshake)
+    }
+}
+
+/// `basic_node_data`, the identity a peer announces during handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BasicNodeData {
+    /// Network identifier UUID bytes.
+    pub network_id: [u8; 16],
+    /// Unique peer id, randomly generated per process.
+    pub peer_id: u64,
+    /// Listening P2P port, zero when the peer does not accept connections.
+    pub my_port: u32,
+    /// RPC port, optional.
+    pub rpc_port: u16,
+    /// RPC credits per hash, optional.
+    pub rpc_credits_per_hash: u32,
+    /// Peer support flags, optional.
+    pub support_flags: u32,
+}
+
+epee_object!(
+    BasicNodeData,
+    network_id: [u8; 16],
+    peer_id: u64,
+    my_port: u32,
+    rpc_port: u16 = 0_u16,
+    rpc_credits_per_hash: u32 = 0_u32,
+    support_flags: u32 = 0_u32,
+);
+
+impl BasicNodeData {
+    /// Local node data for `network` with the given peer id.
+    #[must_use]
+    pub fn local(network: Network, peer_id: u64) -> Self {
+        Self {
+            network_id: network.config().network_id,
+            peer_id,
+            my_port: 0,
+            rpc_port: 0,
+            rpc_credits_per_hash: 0,
+            support_flags: 0,
+        }
+    }
+}
+
+/// `CORE_SYNC_DATA`, the chain state a peer advertises.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CoreSyncData {
+    /// Chain height, i.e. the tip height plus one.
+    pub current_height: u64,
+    /// Low 64 bits of the cumulative difficulty.
+    pub cumulative_difficulty: u64,
+    /// High 64 bits of the cumulative difficulty.
+    pub cumulative_difficulty_top64: u64,
+    /// Block id of the peer tip.
+    pub top_id: [u8; 32],
+    /// Major version of the peer tip.
+    pub top_version: u8,
+    /// Pruning seed, zero for a full node.
+    pub pruning_seed: u32,
+}
+
+epee_object!(
+    CoreSyncData,
+    current_height: u64,
+    cumulative_difficulty: u64,
+    cumulative_difficulty_top64: u64 = 0_u64,
+    top_id: [u8; 32],
+    top_version: u8 = 0_u8,
+    pruning_seed: u32 = 0_u32,
+);
+
+impl CoreSyncData {
+    /// Build sync data from a height, tip id, version, and wide cumulative
+    /// difficulty.
+    #[must_use]
+    pub fn new(
+        current_height: u64,
+        cumulative_difficulty: u128,
+        top_id: [u8; 32],
+        top_version: u8,
+    ) -> Self {
+        Self {
+            current_height,
+            cumulative_difficulty: cumulative_difficulty as u64,
+            cumulative_difficulty_top64: (cumulative_difficulty >> 64) as u64,
+            top_id,
+            top_version,
+            pruning_seed: 0,
+        }
+    }
+
+    /// The 128 bit cumulative difficulty.
+    #[must_use]
+    pub fn wide_difficulty(&self) -> u128 {
+        (u128::from(self.cumulative_difficulty_top64) << 64)
+            | u128::from(self.cumulative_difficulty)
+    }
+}
+
+/// `COMMAND_HANDSHAKE::request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeRequest {
+    /// Local node identity.
+    pub node_data: BasicNodeData,
+    /// Local chain state.
+    pub payload_data: CoreSyncData,
+}
+
+epee_object!(
+    HandshakeRequest,
+    node_data: BasicNodeData,
+    payload_data: CoreSyncData,
+);
+
+/// `COMMAND_HANDSHAKE::response`.
+///
+/// `local_peerlist_new` is intentionally absent: the client does not maintain a
+/// peer list, and unknown fields are skipped by the Epee reader just as the
+/// C++ `KV_SERIALIZE` loader ignores missing ones.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HandshakeResponse {
+    /// Remote node identity.
+    pub node_data: BasicNodeData,
+    /// Remote chain state.
+    pub payload_data: CoreSyncData,
+}
+
+epee_object!(
+    HandshakeResponse,
+    node_data: BasicNodeData,
+    payload_data: CoreSyncData,
+);
+
+/// `COMMAND_TIMED_SYNC::request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedSyncRequest {
+    /// Local chain state.
+    pub payload_data: CoreSyncData,
+}
+
+epee_object!(
+    TimedSyncRequest,
+    payload_data: CoreSyncData,
+);
+
+/// `COMMAND_TIMED_SYNC::response`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimedSyncResponse {
+    /// Remote chain state.
+    pub payload_data: CoreSyncData,
+}
+
+epee_object!(
+    TimedSyncResponse,
+    payload_data: CoreSyncData,
+);
+
+/// `COMMAND_PING::request`, which carries no fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PingRequest;
+
+epee_object!(PingRequest,);
+
+/// `COMMAND_PING::response`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PingResponse {
+    /// Status string, `OK` on success.
+    pub status: String,
+    /// Remote peer id.
+    pub peer_id: u64,
+}
+
+epee_object!(
+    PingResponse,
+    status: String,
+    peer_id: u64,
+);
+
+/// `COMMAND_REQUEST_SUPPORT_FLAGS::request`, which carries no fields.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SupportFlagsRequest;
+
+epee_object!(SupportFlagsRequest,);
+
+/// `COMMAND_REQUEST_SUPPORT_FLAGS::response`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupportFlagsResponse {
+    /// Peer support flags.
+    pub support_flags: u32,
+}
+
+epee_object!(
+    SupportFlagsResponse,
+    support_flags: u32,
+);
+
+/// `NOTIFY_REQUEST_CHAIN::request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainRequest {
+    /// Sparse chain history, reverse chronological, genesis last.
+    pub block_ids: HashList,
+    /// Whether the requester wants pruned blocks.
+    pub prune: bool,
+}
+
+epee_object!(
+    ChainRequest,
+    block_ids: HashList,
+    prune: bool = false,
+);
+
+/// `NOTIFY_RESPONSE_CHAIN_ENTRY::request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChainResponse {
+    /// Height of the first returned block id.
+    pub start_height: u64,
+    /// Peer chain height.
+    pub total_height: u64,
+    /// Low 64 bits of the cumulative difficulty.
+    pub cumulative_difficulty: u64,
+    /// High 64 bits of the cumulative difficulty.
+    pub cumulative_difficulty_top64: u64,
+    /// Block ids starting at the common ancestor.
+    pub m_block_ids: HashList,
+    /// Block weights for the returned ids, when the peer provides them.
+    pub m_block_weights: U64List,
+    /// Serialized first block, when the peer provides it.
+    pub first_block: Bytes,
+}
+
+epee_object!(
+    ChainResponse,
+    start_height: u64,
+    total_height: u64,
+    cumulative_difficulty: u64,
+    cumulative_difficulty_top64: u64 = 0_u64,
+    m_block_ids: HashList,
+    m_block_weights: U64List,
+    first_block: Bytes,
+);
+
+impl ChainResponse {
+    /// The 128 bit cumulative difficulty.
+    #[must_use]
+    pub fn wide_difficulty(&self) -> u128 {
+        (u128::from(self.cumulative_difficulty_top64) << 64)
+            | u128::from(self.cumulative_difficulty)
+    }
+}
+
+/// `NOTIFY_REQUEST_GET_OBJECTS::request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetObjectsRequest {
+    /// Block ids wanted.
+    pub blocks: HashList,
+    /// Whether the requester wants pruned blocks.
+    pub prune: bool,
+}
+
+epee_object!(
+    GetObjectsRequest,
+    blocks: HashList,
+    prune: bool = false,
+);
+
+/// `block_complete_entry`, unpruned Zephyr form.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockCompleteEntry {
+    /// Whether the block is pruned.
+    pub pruned: bool,
+    /// Serialized block.
+    pub block: Bytes,
+    /// Serialized block weight, zero for unpruned responses.
+    pub block_weight: u64,
+    /// Serialized non-coinbase transactions, in block order.
+    pub txs: Vec<Bytes>,
+}
+
+epee_object!(
+    BlockCompleteEntry,
+    pruned: bool = false,
+    block: Bytes,
+    block_weight: u64 = 0_u64,
+    txs: Vec<Bytes>,
+);
+
+/// `NOTIFY_RESPONSE_GET_OBJECTS::request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetObjectsResponse {
+    /// Requested blocks.
+    pub blocks: Vec<BlockCompleteEntry>,
+    /// Ids the peer could not serve.
+    pub missed_ids: HashList,
+    /// Peer chain height.
+    pub current_blockchain_height: u64,
+}
+
+epee_object!(
+    GetObjectsResponse,
+    blocks: Vec<BlockCompleteEntry>,
+    missed_ids: HashList,
+    current_blockchain_height: u64,
+);
+
+/// `NOTIFY_NEW_BLOCK::request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewBlock {
+    /// The block and its transactions.
+    pub b: BlockCompleteEntry,
+    /// Peer chain height.
+    pub current_blockchain_height: u64,
+}
+
+epee_object!(
+    NewBlock,
+    b: BlockCompleteEntry,
+    current_blockchain_height: u64,
+);
+
+/// `NOTIFY_NEW_TRANSACTIONS::request`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewTransactions {
+    /// Transaction blobs.
+    pub txs: Vec<Bytes>,
+    /// Dandelion++ fluff flag, defaults to true like the C++ OPT field.
+    pub dandelionpp_fluff: bool,
+    /// Padding string, named `_` on the wire.
+    pub padding: Bytes,
+}
+
+epee_object!(
+    NewTransactions,
+    txs: Vec<Bytes>,
+    dandelionpp_fluff: bool = true,
+    padding("_"): Bytes,
+);
+
+/// A decoded Zephyr Levin message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ZephyrMessage {
+    /// Handshake request.
+    HandshakeRequest(HandshakeRequest),
+    /// Handshake response.
+    HandshakeResponse(HandshakeResponse),
+    /// Timed sync request.
+    TimedSyncRequest(TimedSyncRequest),
+    /// Timed sync response.
+    TimedSyncResponse(TimedSyncResponse),
+    /// Ping request.
+    PingRequest(PingRequest),
+    /// Ping response.
+    PingResponse(PingResponse),
+    /// Support flags request.
+    SupportFlagsRequest(SupportFlagsRequest),
+    /// Support flags response.
+    SupportFlagsResponse(SupportFlagsResponse),
+    /// Chain request.
+    RequestChain(ChainRequest),
+    /// Chain response.
+    ChainResponse(ChainResponse),
+    /// Object request.
+    RequestObjects(GetObjectsRequest),
+    /// Object response.
+    GetObjectsResponse(GetObjectsResponse),
+    /// A new block notification.
+    NewBlock(NewBlock),
+    /// A new transaction notification.
+    NewTransactions(NewTransactions),
+    /// Any other command, kept as the raw body.
+    Unknown {
+        /// Raw command id.
+        command: u32,
+        /// Raw body bytes.
+        body: Bytes,
+    },
+}
+
+impl LevinBody for ZephyrMessage {
+    type Command = ZephyrCommand;
+
+    fn decode_message<B: Buf>(
+        body: &mut B,
+        ty: MessageType,
+        command: Self::Command,
+    ) -> Result<Self, BucketError> {
+        let message = match (command, ty) {
+            (ZephyrCommand::Handshake, MessageType::Request) => {
+                Self::HandshakeRequest(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::Handshake, MessageType::Response) => {
+                Self::HandshakeResponse(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::TimedSync, MessageType::Request) => {
+                Self::TimedSyncRequest(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::TimedSync, MessageType::Response) => {
+                Self::TimedSyncResponse(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::Ping, MessageType::Request) => {
+                Self::PingRequest(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::Ping, MessageType::Response) => {
+                Self::PingResponse(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::RequestSupportFlags, MessageType::Request) => {
+                Self::SupportFlagsRequest(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::RequestSupportFlags, MessageType::Response) => {
+                Self::SupportFlagsResponse(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::RequestChain, MessageType::Notification) => {
+                Self::RequestChain(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::ResponseChainEntry, MessageType::Notification) => {
+                Self::ChainResponse(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::RequestGetObjects, MessageType::Notification) => {
+                Self::RequestObjects(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::ResponseGetObjects, MessageType::Notification) => {
+                Self::GetObjectsResponse(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::NewBlock, MessageType::Notification) => {
+                Self::NewBlock(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (ZephyrCommand::NewTransactions, MessageType::Notification) => {
+                Self::NewTransactions(from_bytes(body).map_err(bucket_body_error)?)
+            }
+            (command, _) => Self::Unknown {
+                command: command.into(),
+                body: body.copy_to_bytes(body.remaining()),
+            },
+        };
+        Ok(message)
+    }
+
+    fn encode(self, builder: &mut BucketBuilder<Self::Command>) -> Result<(), BucketError> {
+        builder.set_return_code(0);
+        match self {
+            Self::HandshakeRequest(value) => {
+                builder.set_message_type(MessageType::Request);
+                builder.set_command(ZephyrCommand::Handshake);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::HandshakeResponse(value) => {
+                builder.set_message_type(MessageType::Response);
+                builder.set_command(ZephyrCommand::Handshake);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::TimedSyncRequest(value) => {
+                builder.set_message_type(MessageType::Request);
+                builder.set_command(ZephyrCommand::TimedSync);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::TimedSyncResponse(value) => {
+                builder.set_message_type(MessageType::Response);
+                builder.set_command(ZephyrCommand::TimedSync);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::PingRequest(value) => {
+                builder.set_message_type(MessageType::Request);
+                builder.set_command(ZephyrCommand::Ping);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::PingResponse(value) => {
+                builder.set_message_type(MessageType::Response);
+                builder.set_command(ZephyrCommand::Ping);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::SupportFlagsRequest(value) => {
+                builder.set_message_type(MessageType::Request);
+                builder.set_command(ZephyrCommand::RequestSupportFlags);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::SupportFlagsResponse(value) => {
+                builder.set_message_type(MessageType::Response);
+                builder.set_command(ZephyrCommand::RequestSupportFlags);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::RequestChain(value) => {
+                builder.set_message_type(MessageType::Notification);
+                builder.set_command(ZephyrCommand::RequestChain);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::ChainResponse(value) => {
+                builder.set_message_type(MessageType::Notification);
+                builder.set_command(ZephyrCommand::ResponseChainEntry);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::RequestObjects(value) => {
+                builder.set_message_type(MessageType::Notification);
+                builder.set_command(ZephyrCommand::RequestGetObjects);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::GetObjectsResponse(value) => {
+                builder.set_message_type(MessageType::Notification);
+                builder.set_command(ZephyrCommand::ResponseGetObjects);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::NewBlock(value) => {
+                builder.set_message_type(MessageType::Notification);
+                builder.set_command(ZephyrCommand::NewBlock);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::NewTransactions(value) => {
+                builder.set_message_type(MessageType::Notification);
+                builder.set_command(ZephyrCommand::NewTransactions);
+                builder.set_body(to_bytes(value).map_err(bucket_body_error)?.freeze());
+            }
+            Self::Unknown { command, body } => {
+                builder.set_message_type(MessageType::Notification);
+                builder.set_command(ZephyrCommand::from(command));
+                builder.set_body(body);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A blocking Levin framing helper built on the Cuprate codec.
+///
+/// The codec is pure state machine code, so it works with any blocking reader
+/// and writer; no asynchronous runtime is required.
+pub struct LevinFraming {
+    decoder: LevinMessageCodec<ZephyrMessage>,
+    encoder: LevinMessageCodec<ZephyrMessage>,
+    read_buffer: BytesMut,
+    write_buffer: BytesMut,
+    protocol: Protocol,
+}
+
+impl Default for LevinFraming {
+    fn default() -> Self {
+        Self::new(zephyr_protocol())
+    }
+}
+
+impl LevinFraming {
+    /// Build a framing helper with an explicit protocol configuration.
+    #[must_use]
+    pub fn new(protocol: Protocol) -> Self {
+        Self {
+            decoder: LevinMessageCodec::default(),
+            encoder: LevinMessageCodec::default(),
+            read_buffer: BytesMut::new(),
+            write_buffer: BytesMut::new(),
+            protocol,
+        }
+    }
+
+    /// The protocol configuration in use.
+    #[must_use]
+    pub fn protocol(&self) -> &Protocol {
+        &self.protocol
+    }
+
+    /// Encode one message into a fresh byte buffer, header included.
+    pub fn encode(&mut self, message: ZephyrMessage) -> Result<Bytes, P2pError> {
+        self.write_buffer.clear();
+        self.encoder
+            .encode(LevinMessage::Body(message), &mut self.write_buffer)?;
+        Ok(self.write_buffer.split().freeze())
+    }
+
+    /// Feed `bytes` into the decoder and return one message when complete.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Option<ZephyrMessage>, P2pError> {
+        self.read_buffer.extend_from_slice(bytes);
+        Ok(self.decoder.decode(&mut self.read_buffer)?)
+    }
+
+    /// Read one message from `source`.
+    pub fn read(&mut self, source: &mut impl Read) -> Result<ZephyrMessage, P2pError> {
+        let mut chunk = [0_u8; 4096];
+        loop {
+            if let Some(message) = self.decoder.decode(&mut self.read_buffer)? {
+                return Ok(message);
+            }
+            let read = source.read(&mut chunk)?;
+            if read == 0 {
+                return Err(P2pError::Closed);
+            }
+            self.read_buffer.extend_from_slice(&chunk[..read]);
+        }
+    }
+
+    /// Write one message to `sink`.
+    pub fn write(&mut self, sink: &mut impl Write, message: ZephyrMessage) -> Result<(), P2pError> {
+        let bytes = self.encode(message)?;
+        sink.write_all(&bytes)?;
+        sink.flush()?;
+        Ok(())
+    }
+}
+
+/// The size of a Levin bucket header.
+pub const LEVIN_HEADER_SIZE: usize = HEADER_SIZE;
+/// The flags of a request bucket.
+pub const LEVIN_REQUEST_FLAGS: u32 = Flags::REQUEST.bits();
+/// The flags of a response bucket.
+pub const LEVIN_RESPONSE_FLAGS: u32 = Flags::RESPONSE.bits();
+
+/// A locally known chain state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ChainState {
+    /// Chain height, i.e. tip height plus one.
+    pub height: u64,
+    /// Tip block id.
+    pub top_id: Hash32,
+    /// Tip major version.
+    pub top_version: u8,
+    /// Cumulative difficulty at the tip.
+    pub cumulative_difficulty: u128,
+}
+
+impl ChainState {
+    /// Read the local chain state from a store.
+    pub fn from_store(store: &NodeStore) -> Result<Self, NodeError> {
+        let Some((height, hash)) = store.tip()? else {
+            return Ok(Self::default());
+        };
+        let meta = store.height_meta(height)?;
+        let cumulative = store.cumulative_difficulty(height)?.unwrap_or_default();
+        Ok(Self {
+            height: height + 1,
+            top_id: hash,
+            top_version: meta.map_or(0, |meta| meta.major_version),
+            cumulative_difficulty: cumulative,
+        })
+    }
+
+    /// Convert to the wire payload.
+    #[must_use]
+    pub fn payload(&self) -> CoreSyncData {
+        CoreSyncData::new(
+            self.height,
+            self.cumulative_difficulty,
+            self.top_id,
+            self.top_version,
+        )
+    }
+}
+
+/// What a peer announced during handshake.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerInfo {
+    /// Remote peer id.
+    pub peer_id: u64,
+    /// Remote listening port.
+    pub my_port: u32,
+    /// Remote RPC port.
+    pub rpc_port: u16,
+    /// Remote support flags.
+    pub support_flags: u32,
+    /// Remote network identifier.
+    pub network_id: [u8; 16],
+    /// Remote chain state.
+    pub payload: CoreSyncData,
+}
+
+/// The result of one sync round.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReport {
+    /// Peer chain height seen at the start of the round.
+    pub peer_height: u64,
+    /// Height of the common ancestor.
+    pub start_height: u64,
+    /// Number of blocks committed.
+    pub blocks_committed: u64,
+    /// New tip after the round.
+    pub tip: Option<(u64, Hash32)>,
+}
+
+/// A connected Zephyr Levin peer.
+pub struct LevinClient {
+    stream: TcpStream,
+    framing: LevinFraming,
+    network: Network,
+    peer: PeerInfo,
+    local: ChainState,
+    fixed_difficulty: Option<u64>,
+}
+
+impl LevinClient {
+    /// Connect to `address`, complete the handshake, and return the client.
+    ///
+    /// `address` is a `host:port` pair, exactly what `--add-exclusive-node`
+    /// accepts. The handshake rejects peers whose network identifier does not
+    /// match `network`.
+    pub fn connect(
+        address: &str,
+        network: Network,
+        local: ChainState,
+        timeout: Duration,
+    ) -> Result<Self, P2pError> {
+        let stream = connect_with_timeout(address, timeout)?;
+        stream.set_read_timeout(Some(timeout))?;
+        stream.set_write_timeout(Some(timeout))?;
+        stream.set_nodelay(true)?;
+        let mut client = Self {
+            stream,
+            framing: LevinFraming::default(),
+            network,
+            peer: PeerInfo {
+                peer_id: 0,
+                my_port: 0,
+                rpc_port: 0,
+                support_flags: 0,
+                network_id: network.config().network_id,
+                payload: CoreSyncData::default(),
+            },
+            local,
+            fixed_difficulty: None,
+        };
+        client.handshake(local)?;
+        Ok(client)
+    }
+
+    /// Use a fixed difficulty instead of the LWMA retarget when committing
+    /// synced blocks, mirroring `zephyrd --fixed-difficulty`.
+    #[must_use]
+    pub fn with_fixed_difficulty(mut self, difficulty: Option<u64>) -> Self {
+        self.fixed_difficulty = difficulty;
+        self
+    }
+
+    /// The peer information learned during the handshake.
+    #[must_use]
+    pub fn peer(&self) -> &PeerInfo {
+        &self.peer
+    }
+
+    /// The negotiated network.
+    #[must_use]
+    pub fn network(&self) -> Network {
+        self.network
+    }
+
+    /// The underlying stream, for timeout adjustments.
+    pub fn stream_mut(&mut self) -> &mut TcpStream {
+        &mut self.stream
+    }
+
+    fn handshake(&mut self, local: ChainState) -> Result<(), P2pError> {
+        let request = HandshakeRequest {
+            node_data: BasicNodeData::local(self.network, random_peer_id()),
+            payload_data: local.payload(),
+        };
+        self.send(ZephyrMessage::HandshakeRequest(request))?;
+        match self.next_message()? {
+            ZephyrMessage::HandshakeResponse(response) => {
+                if response.node_data.network_id != self.network.config().network_id {
+                    return Err(P2pError::WrongNetwork);
+                }
+                self.peer = PeerInfo {
+                    peer_id: response.node_data.peer_id,
+                    my_port: response.node_data.my_port,
+                    rpc_port: response.node_data.rpc_port,
+                    support_flags: response.node_data.support_flags,
+                    network_id: response.node_data.network_id,
+                    payload: response.payload_data,
+                };
+                Ok(())
+            }
+            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+        }
+    }
+
+    /// Send `COMMAND_TIMED_SYNC`.
+    pub fn timed_sync(&mut self, local: ChainState) -> Result<CoreSyncData, P2pError> {
+        let request = TimedSyncRequest {
+            payload_data: local.payload(),
+        };
+        self.send(ZephyrMessage::TimedSyncRequest(request))?;
+        match self.next_message()? {
+            ZephyrMessage::TimedSyncResponse(response) => {
+                self.peer.payload = response.payload_data.clone();
+                Ok(response.payload_data)
+            }
+            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+        }
+    }
+
+    /// Send `COMMAND_PING`.
+    pub fn ping(&mut self) -> Result<PingResponse, P2pError> {
+        self.send(ZephyrMessage::PingRequest(PingRequest))?;
+        match self.next_message()? {
+            ZephyrMessage::PingResponse(response) => Ok(response),
+            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+        }
+    }
+
+    /// Request the peer chain after the sparse history in `block_ids`.
+    pub fn request_chain(&mut self, block_ids: Vec<Hash32>) -> Result<ChainResponse, P2pError> {
+        if block_ids.is_empty() {
+            return Err(P2pError::ChainSeedMissing);
+        }
+        let request = ChainRequest {
+            block_ids: HashList(block_ids),
+            prune: false,
+        };
+        self.send(ZephyrMessage::RequestChain(request))?;
+        match self.next_message()? {
+            ZephyrMessage::ChainResponse(response) => Ok(response),
+            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+        }
+    }
+
+    /// Request full blocks by id.
+    pub fn request_objects(&mut self, hashes: Vec<Hash32>) -> Result<GetObjectsResponse, P2pError> {
+        let request = GetObjectsRequest {
+            blocks: HashList(hashes),
+            prune: false,
+        };
+        self.send(ZephyrMessage::RequestObjects(request))?;
+        match self.next_message()? {
+            ZephyrMessage::GetObjectsResponse(response) => Ok(response),
+            other => Err(P2pError::UnexpectedMessage(format!("{other:?}"))),
+        }
+    }
+
+    /// Run shadow sync rounds against the connected peer.
+    ///
+    /// Each round asks for the sparse chain history, then downloads the
+    /// missing blocks in chunks of [`BLOCKS_PER_CHUNK`] and commits each block
+    /// once its id, parent link, transaction blobs, and coinbase position check
+    /// out. Rounds repeat until the local chain reaches the peer height seen at
+    /// the handshake or `max_blocks` blocks have been committed.
+    ///
+    /// The client extends the local chain and does not reorganise it. A peer
+    /// whose common ancestor is not on the local chain makes the round fail
+    /// with [`P2pError::InvalidChain`] instead of overwriting stored blocks.
+    pub fn sync(&mut self, store: &NodeStore, max_blocks: usize) -> Result<SyncReport, P2pError> {
+        let peer_height = self.peer.payload.current_height;
+        let local = ChainState::from_store(store)?;
+        let mut report = SyncReport {
+            peer_height,
+            start_height: local.height.saturating_sub(1),
+            blocks_committed: 0,
+            tip: store.tip()?,
+        };
+        let mut remaining = max_blocks;
+        loop {
+            let local = ChainState::from_store(store)?;
+            if local.height >= peer_height || remaining == 0 {
+                break;
+            }
+            let history = store.short_chain_history()?;
+            let chain = self.request_chain(history)?;
+            if chain.m_block_ids.0.is_empty() {
+                return Err(P2pError::InvalidChain(
+                    "peer returned an empty block id list".to_owned(),
+                ));
+            }
+            let ancestor = chain.m_block_ids.0[0];
+            let ancestor_height = store
+                .height_of_hash(&ancestor)?
+                .ok_or_else(|| P2pError::InvalidChain("ancestor block is unknown".to_owned()))?;
+            if ancestor_height != chain.start_height {
+                return Err(P2pError::InvalidChain(format!(
+                    "start height {} does not match ancestor height {ancestor_height}",
+                    chain.start_height
+                )));
+            }
+            report.start_height = ancestor_height;
+            let wanted: Vec<Hash32> = chain.m_block_ids.0[1..]
+                .iter()
+                .take(remaining)
+                .copied()
+                .collect();
+            if wanted.is_empty() {
+                break;
+            }
+            for chunk in wanted.chunks(BLOCKS_PER_CHUNK) {
+                let response = self.request_objects(chunk.to_vec())?;
+                if !response.missed_ids.0.is_empty() {
+                    return Err(P2pError::InvalidChain(format!(
+                        "peer missed {} requested blocks",
+                        response.missed_ids.0.len()
+                    )));
+                }
+                let mut entries = response.blocks.into_iter();
+                for expected in chunk {
+                    let entry = entries.next().ok_or_else(|| {
+                        P2pError::InvalidChain(format!(
+                            "peer returned fewer blocks than requested for {}",
+                            to_hex(expected)
+                        ))
+                    })?;
+                    self.commit_entry(store, *expected, entry)?;
+                    report.blocks_committed += 1;
+                    remaining -= 1;
+                }
+            }
+        }
+        report.tip = store.tip()?;
+        self.local = ChainState::from_store(store)?;
+        Ok(report)
+    }
+
+    fn commit_entry(
+        &mut self,
+        store: &NodeStore,
+        expected: Hash32,
+        entry: BlockCompleteEntry,
+    ) -> Result<(), P2pError> {
+        if entry.pruned {
+            return Err(P2pError::PrunedBlock);
+        }
+        let (parent_height, parent_hash, parent_cumulative) = match store.tip()? {
+            Some((height, hash)) => (
+                height,
+                hash,
+                store.cumulative_difficulty(height)?.unwrap_or_default(),
+            ),
+            None => (0, [0_u8; 32], 0),
+        };
+        let height = parent_height + 1;
+        let block =
+            Block::from_bytes(&entry.block).map_err(|error| P2pError::Epee(error.to_string()))?;
+        let id = block.id();
+        if id != expected {
+            return Err(P2pError::InvalidBlock {
+                height,
+                reason: format!(
+                    "block id {} does not match requested {}",
+                    to_hex(&id),
+                    to_hex(&expected)
+                ),
+            });
+        }
+        if block.header.prev_id != parent_hash {
+            return Err(P2pError::InvalidBlock {
+                height,
+                reason: "previous id does not match the local tip".to_owned(),
+            });
+        }
+        if entry.txs.len() != block.tx_hashes.len() {
+            return Err(P2pError::InvalidBlock {
+                height,
+                reason: format!(
+                    "block carries {} transactions, expected {}",
+                    entry.txs.len(),
+                    block.tx_hashes.len()
+                ),
+            });
+        }
+        let mut transactions = Vec::with_capacity(entry.txs.len());
+        for (blob, hash) in entry.txs.iter().zip(block.tx_hashes.iter()) {
+            let transaction =
+                Transaction::from_bytes(blob).map_err(|error| P2pError::Epee(error.to_string()))?;
+            if transaction.hash() != *hash {
+                return Err(P2pError::InvalidBlock {
+                    height,
+                    reason: format!("transaction {} does not hash to its id", to_hex(hash)),
+                });
+            }
+            transactions.push((*hash, blob.to_vec()));
+        }
+
+        let difficulty = self.next_difficulty(store)?;
+        let cumulative_difficulty = parent_cumulative.saturating_add(u128::from(difficulty));
+        let reward = block
+            .miner_tx
+            .prefix
+            .vout
+            .iter()
+            .fold(0_u64, |total, output| total.saturating_add(output.amount));
+        let block_weight = if entry.block_weight == 0 {
+            entry.block.len() as u64
+        } else {
+            entry.block_weight
+        };
+        let mut record = BlockRecord::new(height, id);
+        record.prev_hash = block.header.prev_id;
+        record.header_blob = block.header.to_bytes();
+        record.block_blob = Some(entry.block.to_vec());
+        record.timestamp = block.header.timestamp;
+        record.major_version = block.header.major_version;
+        record.minor_version = block.header.minor_version;
+        record.nonce = block.header.nonce;
+        record.difficulty = difficulty;
+        record.cumulative_difficulty = cumulative_difficulty;
+        record.reward = reward;
+        record.block_weight = block_weight;
+        record.pricing_record = Some(block.header.pricing_record.clone());
+        record.tx_hashes = block.tx_hashes.clone();
+        record.transactions = transactions;
+        store.commit_block(&record)?;
+        Ok(())
+    }
+
+    fn next_difficulty(&self, store: &NodeStore) -> Result<u64, P2pError> {
+        if let Some(fixed) = self.fixed_difficulty {
+            return Ok(fixed);
+        }
+        let chain_height = store.chain_height()?;
+        if chain_height == 0 {
+            return Ok(1);
+        }
+        let mut offset = chain_height.saturating_sub(DIFFICULTY_WINDOW_V2 as u64);
+        if offset == 0 {
+            offset = 1;
+        }
+        if offset >= chain_height {
+            return Ok(1);
+        }
+        let metas = store.meta_range(offset, chain_height - 1)?;
+        let timestamps: Vec<u64> = metas.iter().map(|meta| meta.timestamp).collect();
+        let cumulative: Vec<u128> = metas
+            .iter()
+            .map(|meta| meta.cumulative_difficulty)
+            .collect();
+        Ok(next_difficulty(
+            &timestamps,
+            &cumulative,
+            DIFFICULTY_TARGET_V2,
+        ))
+    }
+
+    /// Read the next message, answering the housekeeping requests a C++
+    /// `zephyrd` peer sends on an established connection.
+    ///
+    /// The reference node pings peers, asks for support flags when a peer
+    /// advertises none, sends periodic timed sync requests, and relays new
+    /// block and transaction notifications. None of those belong to the
+    /// caller's request/response exchange, so they are handled here or
+    /// dropped.
+    fn next_message(&mut self) -> Result<ZephyrMessage, P2pError> {
+        for _ in 0..64 {
+            match self.recv()? {
+                ZephyrMessage::PingRequest(_) => {
+                    let response = PingResponse {
+                        status: "OK".to_owned(),
+                        peer_id: self.peer.peer_id,
+                    };
+                    self.send(ZephyrMessage::PingResponse(response))?;
+                }
+                ZephyrMessage::SupportFlagsRequest(_) => {
+                    self.send(ZephyrMessage::SupportFlagsResponse(SupportFlagsResponse {
+                        support_flags: LOCAL_SUPPORT_FLAGS,
+                    }))?;
+                }
+                ZephyrMessage::TimedSyncRequest(_) => {
+                    self.send(ZephyrMessage::TimedSyncResponse(TimedSyncResponse {
+                        payload_data: self.local.payload(),
+                    }))?;
+                }
+                ZephyrMessage::NewBlock(_) | ZephyrMessage::NewTransactions(_) => {}
+                other => return Ok(other),
+            }
+        }
+        Err(P2pError::UnexpectedMessage(
+            "peer sent only housekeeping messages".to_owned(),
+        ))
+    }
+
+    fn send(&mut self, message: ZephyrMessage) -> Result<(), P2pError> {
+        let bytes = self.framing.encode(message)?;
+        self.stream.write_all(&bytes)?;
+        self.stream.flush()?;
+        Ok(())
+    }
+
+    fn recv(&mut self) -> Result<ZephyrMessage, P2pError> {
+        self.framing.read(&mut self.stream)
+    }
+}
+
+/// Number of block ids requested per object round, matching
+/// `BLOCKS_SYNCHRONIZING_DEFAULT_COUNT`.
+pub const BLOCKS_PER_CHUNK: usize = 20;
+
+fn connect_with_timeout(address: &str, timeout: Duration) -> Result<TcpStream, P2pError> {
+    let mut last_error = None;
+    for resolved in address.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&resolved, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(P2pError::Io(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "no socket address resolved",
+        )
+    })))
+}
+
+/// Generate a non-zero peer id for the handshake.
+///
+/// `zephyrd` assigns a random `peerid_type`; a mixed timestamp and process id
+/// is sufficient to avoid self collisions across restart.
+fn random_peer_id() -> u64 {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos() as u64);
+    let mixed = nanos ^ (u64::from(std::process::id()) << 32) ^ 0x9e37_79b9_7f4a_7c15;
+    if mixed == 0 {
+        1
+    } else {
+        mixed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_round_trip() {
+        for id in [
+            COMMAND_HANDSHAKE_ID,
+            COMMAND_TIMED_SYNC_ID,
+            COMMAND_PING_ID,
+            NOTIFY_REQUEST_CHAIN_ID,
+            NOTIFY_RESPONSE_CHAIN_ENTRY_ID,
+            NOTIFY_REQUEST_GET_OBJECTS_ID,
+            NOTIFY_RESPONSE_GET_OBJECTS_ID,
+        ] {
+            assert_eq!(u32::from(ZephyrCommand::from(id)), id);
+        }
+        assert_eq!(u32::from(ZephyrCommand::Unknown(42)), 42);
+    }
+
+    #[test]
+    fn hash_list_packs_into_one_blob() {
+        let hashes = vec![[1_u8; 32], [2_u8; 32], [3_u8; 32]];
+        let mut bytes = BytesMut::new();
+        cuprate_epee_encoding::write_bytes(
+            hashes.iter().flatten().copied().collect::<Vec<u8>>(),
+            &mut bytes,
+        )
+        .unwrap();
+        let mut reader = bytes.freeze();
+        let decoded = HashList::read(
+            &mut reader,
+            &Marker {
+                inner_marker: cuprate_epee_encoding::InnerMarker::String,
+                is_seq: false,
+            },
+            EpeeValueLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(decoded.0, hashes);
+    }
+}

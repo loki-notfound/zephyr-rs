@@ -13,7 +13,7 @@
 
 use std::path::Path;
 
-use redb::{Database, ReadableTable, TableDefinition};
+use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zephyr_djed::CirculatingSupply;
@@ -56,6 +56,7 @@ const META_NETWORK: &str = "network";
 const META_TIP_HEIGHT: &str = "tip_height";
 const META_TIP_HASH: &str = "tip_hash";
 const META_RESERVE_INFO: &str = "reserve_info";
+const META_TX_COUNT: &str = "tx_count";
 
 /// Errors returned by the node storage and RPC layer.
 #[derive(Debug, Error)]
@@ -235,13 +236,18 @@ pub struct ChainTip {
 /// Pure Rust node storage.
 pub struct NodeStore {
     database: Database,
+    path: Option<std::path::PathBuf>,
 }
 
 impl NodeStore {
     /// Open or create a database at `path`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, NodeError> {
-        let database = Database::create(path).map_err(storage)?;
-        let store = Self { database };
+        let path = path.as_ref().to_path_buf();
+        let database = Database::create(&path).map_err(storage)?;
+        let store = Self {
+            database,
+            path: Some(path),
+        };
         store.ensure_tables()?;
         Ok(store)
     }
@@ -252,7 +258,10 @@ impl NodeStore {
         let database = Database::builder()
             .create_with_backend(redb::backends::InMemoryBackend::new())
             .map_err(storage)?;
-        let store = Self { database };
+        let store = Self {
+            database,
+            path: None,
+        };
         store.ensure_tables()?;
         Ok(store)
     }
@@ -321,6 +330,10 @@ impl NodeStore {
                     .insert(height, block.as_bytes())
                     .map_err(storage)?;
             }
+            // The compatibility helper does not maintain the tip or the
+            // transaction counter, so drop the cached count.
+            let mut meta = write.open_table(META).map_err(storage)?;
+            let _ = meta.remove(META_TX_COUNT).map_err(storage)?;
         }
         write.commit().map_err(storage)?;
         Ok(())
@@ -430,6 +443,19 @@ impl NodeStore {
                     .map_err(storage)?;
                 meta.insert(META_TIP_HASH, record.hash.as_slice())
                     .map_err(storage)?;
+                // Keep the cached transaction count in step when it is
+                // already known. A missing entry is filled lazily by
+                // [`Self::total_transactions`].
+                let increment = 1 + record.tx_hashes.len() as u64;
+                let cached = meta
+                    .get(META_TX_COUNT)
+                    .map_err(storage)?
+                    .and_then(|value| value.value().try_into().ok().map(u64::from_le_bytes));
+                if let Some(count) = cached {
+                    let updated = count.saturating_add(increment);
+                    meta.insert(META_TX_COUNT, updated.to_le_bytes().as_slice())
+                        .map_err(storage)?;
+                }
             }
         }
         write.commit().map_err(storage)?;
@@ -453,6 +479,7 @@ impl NodeStore {
 
         let write = self.database.begin_write().map_err(storage)?;
         let mut popped = Vec::new();
+        let mut popped_transactions = 0_u64;
         {
             for height in (target_height + 1..=tip_height).rev() {
                 let hash = {
@@ -480,6 +507,7 @@ impl NodeStore {
                 };
 
                 remove_height(&write, height)?;
+                popped_transactions += 1 + tx_hashes.len() as u64;
                 {
                     let mut index = write.open_table(HASH_TO_HEIGHT).map_err(storage)?;
                     let _ = index.remove(hash.as_slice()).map_err(storage)?;
@@ -540,6 +568,15 @@ impl NodeStore {
                     let _ = meta.remove(META_TIP_HEIGHT).map_err(storage)?;
                     let _ = meta.remove(META_TIP_HASH).map_err(storage)?;
                 }
+            }
+            let cached = meta
+                .get(META_TX_COUNT)
+                .map_err(storage)?
+                .and_then(|value| value.value().try_into().ok().map(u64::from_le_bytes));
+            if let Some(count) = cached {
+                let updated = count.saturating_sub(popped_transactions);
+                meta.insert(META_TX_COUNT, updated.to_le_bytes().as_slice())
+                    .map_err(storage)?;
             }
         }
         write.commit().map_err(storage)?;
@@ -796,6 +833,175 @@ impl NodeStore {
         Ok(self
             .get_meta(META_RESERVE_INFO)?
             .and_then(|bytes| String::from_utf8(bytes).ok()))
+    }
+
+    /// Chain height, i.e. the tip height plus one, or zero for an empty store.
+    ///
+    /// This is the value the C++ RPC reports as `height`: the number of blocks
+    /// including genesis, not the zero based tip height.
+    pub fn chain_height(&self) -> Result<u64, NodeError> {
+        Ok(self.tip()?.map_or(0, |(height, _)| height + 1))
+    }
+
+    /// Total number of transactions, including one coinbase per block.
+    ///
+    /// The count is cached in metadata and maintained incrementally by
+    /// [`Self::commit_block`] and [`Self::pop_blocks`]. Databases written by an
+    /// older build are counted once and then cached.
+    pub fn total_transactions(&self) -> Result<u64, NodeError> {
+        if let Some(bytes) = self.get_meta(META_TX_COUNT)? {
+            if let Ok(count) = <[u8; 8]>::try_from(bytes.as_slice()) {
+                return Ok(u64::from_le_bytes(count));
+            }
+        }
+        let Some(tip) = self.max_height()? else {
+            return Ok(0);
+        };
+        let mut total = 0_u64;
+        let read = self.database.begin_read().map_err(storage)?;
+        let table = read.open_table(HEIGHT_META).map_err(storage)?;
+        let range = table.range(0_u64..=tip).map_err(storage)?;
+        for entry in range {
+            let (_, bytes) = entry.map_err(storage)?;
+            let meta: HeightMeta = serde_json::from_slice(bytes.value())?;
+            total = total.saturating_add(1 + meta.tx_hashes.len() as u64);
+        }
+        drop(table);
+        drop(read);
+        self.set_meta(META_TX_COUNT, total.to_le_bytes().as_slice())?;
+        Ok(total)
+    }
+
+    /// Number of stored blocks, including gaps if a store ever has any.
+    pub fn block_count(&self) -> Result<u64, NodeError> {
+        let read = self.database.begin_read().map_err(storage)?;
+        let table = read.open_table(HEIGHT_META).map_err(storage)?;
+        table.len().map_err(storage)
+    }
+
+    /// The most recent block metadata, oldest first, capped at `count`.
+    pub fn recent_meta(&self, count: usize) -> Result<Vec<HeightMeta>, NodeError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let Some((tip, _)) = self.tip()? else {
+            return Ok(Vec::new());
+        };
+        let start = tip.saturating_sub(count as u64 - 1);
+        self.meta_range(start, tip)
+    }
+
+    /// Block metadata for the inclusive height range `start..=end`, oldest
+    /// first.
+    pub fn meta_range(&self, start: u64, end: u64) -> Result<Vec<HeightMeta>, NodeError> {
+        if end < start {
+            return Ok(Vec::new());
+        }
+        let read = self.database.begin_read().map_err(storage)?;
+        let table = read.open_table(HEIGHT_META).map_err(storage)?;
+        let mut out = Vec::new();
+        let range = table.range(start..=end).map_err(storage)?;
+        for entry in range {
+            let (_, bytes) = entry.map_err(storage)?;
+            out.push(serde_json::from_slice(bytes.value())?);
+        }
+        Ok(out)
+    }
+
+    /// The most recent block timestamps, oldest first, capped at `count`.
+    pub fn recent_timestamps(&self, count: usize) -> Result<Vec<u64>, NodeError> {
+        Ok(self
+            .recent_meta(count)?
+            .into_iter()
+            .map(|meta| meta.timestamp)
+            .collect())
+    }
+
+    /// The most recent block weights, oldest first, capped at `count`.
+    pub fn recent_weights(&self, count: usize) -> Result<Vec<u64>, NodeError> {
+        Ok(self
+            .recent_meta(count)?
+            .into_iter()
+            .map(|meta| meta.block_weight)
+            .collect())
+    }
+
+    /// The most recent cumulative difficulties, oldest first.
+    pub fn recent_cumulative_difficulties(&self, count: usize) -> Result<Vec<u128>, NodeError> {
+        Ok(self
+            .recent_meta(count)?
+            .into_iter()
+            .map(|meta| meta.cumulative_difficulty)
+            .collect())
+    }
+
+    /// Build the sparse block id history sent in `NOTIFY_REQUEST_CHAIN`.
+    ///
+    /// This mirrors `Blockchain::get_short_chain_history`: the ten most recent
+    /// blocks are listed sequentially, after which the back offset doubles,
+    /// and the genesis block closes the list. The list is in reverse
+    /// chronological order, exactly as the C++ peer expects.
+    pub fn short_chain_history(&self) -> Result<Vec<Hash32>, NodeError> {
+        let Some((tip, _)) = self.tip()? else {
+            return Ok(Vec::new());
+        };
+        let size = tip + 1;
+        let mut ids = Vec::new();
+        let mut current_back_offset = 1_u64;
+        let mut current_multiplier = 1_u64;
+        let mut index = 0_u64;
+        let mut genesis_included = false;
+        while current_back_offset < size {
+            let height = size - current_back_offset;
+            ids.push(self.get_block_hash(height)?);
+            if height == 0 {
+                genesis_included = true;
+            }
+            if index < 10 {
+                current_back_offset += 1;
+            } else {
+                current_multiplier *= 2;
+                current_back_offset += current_multiplier;
+            }
+            index += 1;
+        }
+        if !genesis_included {
+            let genesis = self.get_block_hash(0).map_err(|error| match error {
+                NodeError::NotFound(_) => NodeError::ChainLink(
+                    "the store has no genesis block; seed height 0 before syncing".to_owned(),
+                ),
+                other => other,
+            })?;
+            ids.push(genesis);
+        }
+        Ok(ids)
+    }
+
+    /// Hash of the coinbase transaction in a stored block, when the full block
+    /// blob is available.
+    ///
+    /// A blob that does not decode as a Zephyr block is reported as unknown
+    /// rather than failing the whole RPC response; the store is expected to
+    /// hold only valid blocks, so this path covers compatibility placeholders.
+    pub fn miner_tx_hash(&self, height: u64) -> Result<Option<Hash32>, NodeError> {
+        let blob = match self.get_block(height) {
+            Ok(blob) => blob,
+            Err(NodeError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Ok(block) = zephyr_primitives::Block::from_bytes(&blob) else {
+            return Ok(None);
+        };
+        Ok(Some(block.miner_tx.hash()))
+    }
+
+    /// Size of the database file in bytes, or zero for an in-memory store.
+    #[must_use]
+    pub fn database_size(&self) -> u64 {
+        self.path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .map_or(0, |metadata| metadata.len())
     }
 
     fn set_meta(&self, key: &str, value: &[u8]) -> Result<(), NodeError> {
