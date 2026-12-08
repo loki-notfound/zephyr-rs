@@ -672,6 +672,7 @@ impl WalletService {
             match self.state.block_ids.get(height as usize) {
                 Some(known) if *known == id => continue,
                 Some(_) => {
+                    check_reorg(offset, height, self.state.block_ids.len() as u64)?;
                     // Reorg: detach everything from `height`.
                     let keep = height.saturating_sub(1);
                     let tracker = self.store.tracker_mut();
@@ -711,18 +712,7 @@ impl WalletService {
                     received,
                 )?;
             }
-            let reward: u64 = block
-                .miner_tx
-                .prefix
-                .vout
-                .iter()
-                .filter(|output| {
-                    output.target.asset_type().is_some_and(|asset| {
-                        zephyr_primitives::types::decode_asset(asset) == Some(Asset::Zph)
-                    })
-                })
-                .map(|output| output.amount)
-                .sum();
+            let reward = zph_coinbase_reward(&block.miner_tx);
             if reward > 0 {
                 self.state.last_block_reward = reward;
             }
@@ -807,7 +797,7 @@ impl WalletService {
             .iter()
             .filter(|((asset, _), _)| Some(*asset) == spent_asset)
             .map(|(_, (amount, _))| *amount)
-            .sum();
+            .fold(0_u64, u64::saturating_add);
         if spent_total > 0 {
             let asset = spent_asset.unwrap_or(Asset::Zph);
             let pending = self
@@ -1232,6 +1222,54 @@ impl WalletService {
     }
 }
 
+/// `ORPHANED_BLOCKS_MAX_COUNT`, the default `wallet2::m_max_reorg_depth`.
+pub const MAX_REORG_DEPTH: u64 = 100;
+
+/// The two checks `wallet2::process_parsed_blocks` applies before it detaches
+/// blocks for a reorganisation reported by the daemon:
+///
+/// * a split may not start at the first block of a `get_blocks` response,
+///   which an honest daemon always anchors on a block the wallet knows;
+/// * the reorg depth may not exceed [`MAX_REORG_DEPTH`], so a hostile or
+///   broken daemon cannot unwind an arbitrary amount of wallet history.
+fn check_reorg(offset: usize, height: u64, known_blocks: u64) -> Result<(), ServiceError> {
+    if offset == 0 {
+        return Err(ServiceError::new(
+            codes::UNKNOWN_ERROR,
+            format!(
+                "wrong daemon response: split starts from the first block in response \
+                 (height {height})"
+            ),
+        ));
+    }
+    let depth = known_blocks.saturating_sub(height);
+    if depth > MAX_REORG_DEPTH {
+        return Err(ServiceError::new(
+            codes::UNKNOWN_ERROR,
+            format!("reorg exceeds maximum allowed depth, reorg depth: {depth}"),
+        ));
+    }
+    Ok(())
+}
+
+/// ZPH paid by a coinbase, used for the `get_transfers` block reward hint.
+///
+/// The amounts come from the daemon, so the total saturates instead of
+/// overflowing (an overflow would panic a debug build of the wallet).
+fn zph_coinbase_reward(miner_tx: &Transaction) -> u64 {
+    miner_tx
+        .prefix
+        .vout
+        .iter()
+        .filter(|output| {
+            output.target.asset_type().is_some_and(|asset| {
+                zephyr_primitives::types::decode_asset(asset) == Some(Asset::Zph)
+            })
+        })
+        .map(|output| output.amount)
+        .fold(0_u64, u64::saturating_add)
+}
+
 fn tracker_remove(tracker: &mut BalanceTracker, txid: &Hash, kind: TransferKind) {
     tracker.remove_transfer(txid, kind);
 }
@@ -1300,5 +1338,60 @@ pub fn keys_from_secrets(
         spend_public: public_key_from_secret(&spend_secret),
         spend_secret: Some(spend_secret),
         view_secret,
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    use zephyr_primitives::types::{TransactionPrefix, TxOut, TxOutTarget};
+
+    fn coinbase(outputs: &[(&str, u64)]) -> Transaction {
+        Transaction {
+            prefix: TransactionPrefix {
+                version: 2,
+                unlock_time: 60,
+                vin: vec![TxIn::Gen { height: 0 }],
+                vout: outputs
+                    .iter()
+                    .map(|(asset, amount)| TxOut {
+                        amount: *amount,
+                        target: TxOutTarget::TaggedKey {
+                            key: [1_u8; 32],
+                            asset_type: asset.as_bytes().to_vec(),
+                            view_tag: 0,
+                        },
+                    })
+                    .collect(),
+                extra: Vec::new(),
+                pricing_record_height: 0,
+                amount_burnt: 0,
+                amount_minted: 0,
+            },
+            signatures: Vec::new(),
+            rct_base: vec![0],
+            rct_prunable: Vec::new(),
+        }
+    }
+
+    /// Ground truth `SB-009` (`wallet2::refresh`): reorgs are bounded by the
+    /// C++ `max_reorg_depth` default and may not start at the response anchor.
+    #[test]
+    fn reorgs_follow_wallet2_depth_and_anchor_rules() {
+        assert!(check_reorg(1, 950, 1_000).is_ok());
+        assert!(check_reorg(5, 900, 1_000).is_ok());
+        assert!(check_reorg(5, 899, 1_000).is_err());
+        assert!(check_reorg(5, 0, 1_000).is_err());
+        assert!(check_reorg(0, 999, 1_000).is_err());
+    }
+
+    /// A hostile daemon can serve a coinbase whose outputs sum past
+    /// `u64::MAX`; the wallet must not panic while refreshing.
+    #[test]
+    fn coinbase_reward_from_a_hostile_daemon_saturates() {
+        let tx = coinbase(&[("ZPH", u64::MAX), ("ZPH", u64::MAX), ("ZSD", 5)]);
+        assert_eq!(zph_coinbase_reward(&tx), u64::MAX);
+        let tx = coinbase(&[("ZPH", 7), ("ZSD", 9), ("ZEPH", 5)]);
+        assert_eq!(zph_coinbase_reward(&tx), 12);
     }
 }

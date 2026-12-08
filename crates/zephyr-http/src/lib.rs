@@ -151,7 +151,7 @@ impl HttpRequest {
         let path = target.split('?').next().unwrap_or_default().to_owned();
 
         let mut headers = Vec::new();
-        let mut content_length = 0_usize;
+        let mut content_length: Option<usize> = None;
         for line in lines {
             let Some((name, value)) = line.split_once(':') else {
                 continue;
@@ -159,7 +159,13 @@ impl HttpRequest {
             let name = name.trim().to_ascii_lowercase();
             let value = value.trim().to_owned();
             if name == "content-length" {
-                content_length = value.parse().map_err(|_| ReadError::Malformed)?;
+                // Digits only (no sign, no list), and every repetition must
+                // agree: conflicting lengths are the request smuggling shape.
+                let parsed = parse_content_length(&value).ok_or(ReadError::Malformed)?;
+                if content_length.is_some_and(|previous| previous != parsed) {
+                    return Err(ReadError::Malformed);
+                }
+                content_length = Some(parsed);
             }
             if name == "transfer-encoding" {
                 // Chunked bodies are not used by epee clients.
@@ -167,6 +173,7 @@ impl HttpRequest {
             }
             headers.push((name, value));
         }
+        let content_length = content_length.unwrap_or(0);
         if content_length > limits.max_body_bytes {
             return Err(ReadError::BodyTooLarge);
         }
@@ -197,6 +204,14 @@ impl HttpRequest {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.as_str())
     }
+}
+
+/// A `Content-Length` value: one or more ASCII digits that fit in `usize`.
+fn parse_content_length(value: &str) -> Option<usize> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
 }
 
 fn read_before(
@@ -491,6 +506,52 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_secs(3));
 
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn content_length_must_be_digits_and_unambiguous() {
+        assert_eq!(parse_content_length("0"), Some(0));
+        assert_eq!(parse_content_length("17"), Some(17));
+        for bad in [
+            "",
+            "+5",
+            "-1",
+            "5 ",
+            "0x10",
+            "5,5",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(parse_content_length(bad), None, "{bad:?}");
+        }
+
+        let config = ServerConfig {
+            workers: 1,
+            queue: 2,
+            limits: Limits {
+                max_header_bytes: 1024,
+                max_body_bytes: 64,
+                request_deadline: Duration::from_millis(500),
+                write_timeout: Duration::from_secs(1),
+            },
+        };
+        let (address, shutdown, handle) = spawn_server(config);
+        let conflicting = exchange(
+            address,
+            b"POST /json_rpc HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 10\r\n\r\n{}",
+        );
+        assert!(conflicting.starts_with("HTTP/1.1 400"), "{conflicting}");
+        let signed = exchange(
+            address,
+            b"POST /json_rpc HTTP/1.1\r\nContent-Length: +2\r\n\r\n{}",
+        );
+        assert!(signed.starts_with("HTTP/1.1 400"), "{signed}");
+        let repeated = exchange(
+            address,
+            b"POST /json_rpc HTTP/1.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(repeated.starts_with("HTTP/1.1 200"), "{repeated}");
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();
     }

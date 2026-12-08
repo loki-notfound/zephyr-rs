@@ -135,6 +135,12 @@ impl GammaPicker {
         if rct_offsets.len() < spendable_age {
             return Err(builder_error("bad offset calculation"));
         }
+        // A cumulative distribution never decreases. A daemon that sends a
+        // decreasing one would otherwise make `pick` subtract offsets out of
+        // order (`get_rct_distribution` prefix sums the daemon counts).
+        if rct_offsets.windows(2).any(|pair| pair[1] < pair[0]) {
+            return Err(builder_error("output distribution is not cumulative"));
+        }
         let blocks_in_a_year = (86_400 * 365 / DIFFICULTY_TARGET_V2) as usize;
         let blocks_to_consider = rct_offsets.len().min(blocks_in_a_year);
         let last = rct_offsets.last().copied().unwrap_or(0);
@@ -182,7 +188,7 @@ impl GammaPicker {
         } else {
             x = rand_idx(rng, RECENT_SPEND_WINDOW) as f64;
         }
-        let output_index = (x / self.average_output_time) as u64;
+        let output_index = output_index_from_age(x, self.average_output_time)?;
         if output_index >= self.num_rct_outputs {
             return None;
         }
@@ -203,6 +209,24 @@ impl GammaPicker {
         }
         Some(first_rct + rand_idx(rng, n_rct))
     }
+}
+
+/// The `ZEPH-SB-009` guard from `gamma_picker::pick`: convert an output age
+/// to an index only when `age / average_output_time` is a finite value in
+/// `[0, 2^64)`, otherwise report a bad pick.
+///
+/// Rust's saturating `as u64` has no undefined behavior, but it maps NaN to
+/// zero, which would silently select the newest output instead of being
+/// rejected like the patched C++ code does.
+fn output_index_from_age(age: f64, average_output_time: f64) -> Option<u64> {
+    if average_output_time.is_nan() || average_output_time <= 0.0 {
+        return None;
+    }
+    let index = age / average_output_time;
+    if !index.is_finite() || index < 0.0 || index >= 18_446_744_073_709_551_616.0 {
+        return None;
+    }
+    Some(index as u64)
 }
 
 // -------------------------------------------------------------------------
@@ -375,9 +399,14 @@ impl DecoySelector {
                 return Err(builder_error("picked output was not requested"));
             };
             let member = members[position];
+            // Ring members are identified by their global index. A daemon
+            // that returns two different keys for one index must not get a
+            // duplicate index into the ring (a zero relative offset).
             if !member.unlocked
                 || member.global_index == real.global_output_index
-                || ring.contains(&member)
+                || ring
+                    .iter()
+                    .any(|existing| existing.global_index == member.global_index)
                 || !is_in_main_subgroup(&member.key)
                 || !is_in_main_subgroup(&member.commitment)
             {
@@ -1652,6 +1681,42 @@ mod tests {
         assert_eq!(calculate_fee_from_weight(20_000, 1_501, 10_000), 30_020_000);
         assert_eq!(calculate_fee_from_weight(3, 7, 1), 21);
         assert_eq!(calculate_fee_from_weight(3, 7, 0), 21);
+    }
+
+    /// `ZEPH-SB-009`: non-finite, negative, or oversized quotients are bad
+    /// picks; NaN no longer saturates to index zero.
+    #[test]
+    fn zeph_sb_009_gamma_picker_rejects_non_finite_indices() {
+        assert_eq!(output_index_from_age(f64::NAN, 1.0), None);
+        assert_eq!(output_index_from_age(1.0, f64::NAN), None);
+        assert_eq!(output_index_from_age(1.0, 0.0), None);
+        assert_eq!(output_index_from_age(1.0, -1.0), None);
+        assert_eq!(output_index_from_age(f64::INFINITY, 1.0), None);
+        assert_eq!(output_index_from_age(-1.0, 1.0), None);
+        assert_eq!(output_index_from_age(6.32624e64, 1.0), None);
+        assert_eq!(
+            output_index_from_age(18_446_744_073_709_551_616.0, 1.0),
+            None
+        );
+        assert_eq!(output_index_from_age(0.0, f64::INFINITY), Some(0));
+        assert_eq!(output_index_from_age(240.0, 120.0), Some(2));
+    }
+
+    /// `ZEPH-SB-002` / ground truth `SB-005`: short and empty distributions
+    /// are rejected instead of indexing before the start of the offsets, and a
+    /// non-cumulative distribution from a hostile daemon is refused.
+    #[test]
+    fn gamma_picker_rejects_short_empty_and_decreasing_distributions() {
+        for length in 0..CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE as usize {
+            let offsets: Vec<u64> = (1..=length as u64).collect();
+            assert!(GammaPicker::new(offsets).is_err(), "length {length}");
+        }
+        assert!(GammaPicker::new(vec![0; 12]).is_err());
+        let mut decreasing: Vec<u64> = (1..=20).map(|i| i * 10).collect();
+        decreasing[15] = 5;
+        assert!(GammaPicker::new(decreasing).is_err());
+        let exact: Vec<u64> = (1..=CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE).collect();
+        assert!(GammaPicker::new(exact).is_ok());
     }
 
     #[test]

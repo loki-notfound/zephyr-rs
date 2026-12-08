@@ -117,13 +117,18 @@ pub struct PricingRecord {
     /// Oracle timestamp in seconds.
     pub timestamp: u64,
     /// RSA-512 PKCS#1 v1.5 SHA-256 signature over the canonical message.
-    #[serde(with = "signature_serde")]
+    #[serde(with = "signature_serde", default = "signature_serde::zero")]
     pub signature: [u8; SIGNATURE_LEN],
 }
 
 mod signature_serde {
     use serde::de::Error as _;
     use serde::{Deserialize, Deserializer, Serializer};
+
+    /// A record without a `signature` field carries the zero signature.
+    pub const fn zero() -> [u8; 64] {
+        [0_u8; 64]
+    }
 
     pub fn serialize<S: Serializer>(
         signature: &[u8; 64],
@@ -132,17 +137,18 @@ mod signature_serde {
         serializer.serialize_str(&hex(signature))
     }
 
+    /// The `ZEPH-SB-001` rule from `pricing_record::_load`: an empty string
+    /// is the all zero signature of a default record, anything else must be
+    /// exactly 128 strict hex digits. The input is validated in full before a
+    /// signature is produced, so a rejected record never yields a partial
+    /// signature.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<[u8; 64], D::Error> {
         let text = String::deserialize(deserializer)?;
-        if text.len() != 128 {
-            return Err(D::Error::custom("signature must be 128 hex characters"));
+        if text.is_empty() {
+            return Ok([0_u8; 64]);
         }
-        let mut out = [0_u8; 64];
-        for (index, chunk) in text.as_bytes().chunks_exact(2).enumerate() {
-            let chunk = std::str::from_utf8(chunk).map_err(D::Error::custom)?;
-            out[index] = u8::from_str_radix(chunk, 16).map_err(D::Error::custom)?;
-        }
-        Ok(out)
+        zephyr_primitives::decode_hex_array::<64>(&text)
+            .ok_or_else(|| D::Error::custom("signature must be empty or 128 hex characters"))
     }
 
     fn hex(bytes: &[u8]) -> String {

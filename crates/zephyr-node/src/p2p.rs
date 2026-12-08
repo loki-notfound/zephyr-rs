@@ -40,7 +40,7 @@ use thiserror::Error;
 use tokio_util::codec::{Decoder, Encoder};
 use zephyr_primitives::{Block, Network, Transaction};
 
-use crate::difficulty::{next_difficulty, DIFFICULTY_TARGET_V2, DIFFICULTY_WINDOW_V2};
+use crate::difficulty::next_difficulty_for_store;
 use crate::storage::{to_hex, BlockRecord, Hash32, NodeError, NodeStore};
 use crate::validator::{
     build_reserve_snapshot, BlockValidator, ChainLink, ValidationContext, ValidatorConfig,
@@ -80,6 +80,14 @@ const LEVIN_SIGNATURE: u64 = 0x0101010101012101;
 const LEVIN_PROTOCOL_VERSION: u32 = 1;
 /// Maximum bucket size after the handshake, 100 MB.
 const MAX_PACKET_SIZE: u64 = 100_000_000;
+/// Maximum bucket size before the handshake completes, 256 KiB, matching
+/// `LEVIN_INITIAL_MAX_PACKET_SIZE` in `contrib/epee/include/net/levin_base.h`.
+pub const MAX_PACKET_SIZE_BEFORE_HANDSHAKE: u64 = 256 * 1024;
+/// `BLOCKS_IDS_SYNCHRONIZING_MAX_COUNT` from `cryptonote_config.h`: the most
+/// block ids a `NOTIFY_RESPONSE_CHAIN_ENTRY` may carry.
+pub const BLOCKS_IDS_SYNCHRONIZING_MAX_COUNT: usize = 25_000;
+/// `CRYPTONOTE_MAX_BLOCK_NUMBER` from `cryptonote_config.h`.
+pub const CRYPTONOTE_MAX_BLOCK_NUMBER: u64 = 500_000_000;
 /// Support flags this client advertises. Zero means no fluffy block support,
 /// which is accurate: the client only performs full block shadow sync.
 pub const LOCAL_SUPPORT_FLAGS: u32 = 0;
@@ -94,7 +102,8 @@ pub fn zephyr_protocol() -> Protocol {
     Protocol {
         version: LEVIN_PROTOCOL_VERSION,
         signature: LEVIN_SIGNATURE,
-        ..Protocol::default()
+        max_packet_size_before_handshake: MAX_PACKET_SIZE_BEFORE_HANDSHAKE,
+        max_packet_size: MAX_PACKET_SIZE,
     }
 }
 
@@ -328,9 +337,35 @@ impl From<ZephyrCommand> for u32 {
     }
 }
 
+impl ZephyrCommand {
+    /// Per command bucket limit, `cryptonote_connection_context::get_max_bytes`
+    /// in `src/cryptonote_basic/connection_context.cpp`.
+    ///
+    /// The C++ values above the 100 MB packet ceiling are kept verbatim; the
+    /// codec also enforces [`MAX_PACKET_SIZE`] and, before the handshake,
+    /// [`MAX_PACKET_SIZE_BEFORE_HANDSHAKE`]. Unknown commands fall back to
+    /// the packet ceiling instead of `SIZE_MAX`, so they can never request a
+    /// larger allocation than the largest known message.
+    #[must_use]
+    pub const fn max_bytes(&self) -> u64 {
+        match self {
+            Self::Handshake | Self::TimedSync => 65_536,
+            Self::Ping | Self::RequestSupportFlags => 4_096,
+            Self::NewBlock | Self::NewTransactions | Self::ResponseGetObjects => 128 * 1024 * 1024,
+            Self::RequestGetObjects => 2 * 1024 * 1024,
+            Self::RequestChain => 512 * 1024,
+            Self::ResponseChainEntry | Self::NewFluffyBlock | Self::GetTxPoolComplement => {
+                4 * 1024 * 1024
+            }
+            Self::RequestFluffyMissingTx => 1024 * 1024,
+            Self::Unknown(_) => MAX_PACKET_SIZE,
+        }
+    }
+}
+
 impl LevinCommand for ZephyrCommand {
     fn bucket_size_limit(&self) -> u64 {
-        MAX_PACKET_SIZE
+        self.max_bytes().min(MAX_PACKET_SIZE)
     }
 
     fn is_handshake(&self) -> bool {
@@ -1184,11 +1219,7 @@ impl LevinClient {
             }
             let history = store.short_chain_history()?;
             let chain = self.request_chain(history)?;
-            if chain.m_block_ids.0.is_empty() {
-                return Err(P2pError::InvalidChain(
-                    "peer returned an empty block id list".to_owned(),
-                ));
-            }
+            validate_chain_response(&chain)?;
             let ancestor = chain.m_block_ids.0[0];
             let ancestor_height = store
                 .height_of_hash(&ancestor)?
@@ -1210,6 +1241,13 @@ impl LevinClient {
             }
             for chunk in wanted.chunks(BLOCKS_PER_CHUNK) {
                 let response = self.request_objects(chunk.to_vec())?;
+                if response.blocks.len() > chunk.len() {
+                    return Err(P2pError::InvalidChain(format!(
+                        "peer returned {} blocks for {} requested ids",
+                        response.blocks.len(),
+                        chunk.len()
+                    )));
+                }
                 if !response.missed_ids.0.is_empty() {
                     return Err(P2pError::InvalidChain(format!(
                         "peer missed {} requested blocks",
@@ -1311,13 +1349,8 @@ impl LevinClient {
             transactions.push((*hash, blob.to_vec()));
         }
 
-        let difficulty = self.next_difficulty(store)?;
-        let reward = block
-            .miner_tx
-            .prefix
-            .vout
-            .iter()
-            .fold(0_u64, |total, output| total.saturating_add(output.amount));
+        let difficulty = next_difficulty_for_store(store, self.fixed_difficulty)?;
+        let reward = coinbase_reward(&block);
         let block_weight = if entry.block_weight == 0 {
             entry.block.len() as u64
         } else {
@@ -1386,34 +1419,6 @@ impl LevinClient {
         Ok(())
     }
 
-    fn next_difficulty(&self, store: &NodeStore) -> Result<u64, P2pError> {
-        if let Some(fixed) = self.fixed_difficulty {
-            return Ok(fixed);
-        }
-        let chain_height = store.chain_height()?;
-        if chain_height == 0 {
-            return Ok(1);
-        }
-        let mut offset = chain_height.saturating_sub(DIFFICULTY_WINDOW_V2 as u64);
-        if offset == 0 {
-            offset = 1;
-        }
-        if offset >= chain_height {
-            return Ok(1);
-        }
-        let metas = store.meta_range(offset, chain_height - 1)?;
-        let timestamps: Vec<u64> = metas.iter().map(|meta| meta.timestamp).collect();
-        let cumulative: Vec<u128> = metas
-            .iter()
-            .map(|meta| meta.cumulative_difficulty)
-            .collect();
-        Ok(next_difficulty(
-            &timestamps,
-            &cumulative,
-            DIFFICULTY_TARGET_V2,
-        ))
-    }
-
     /// Read the next message, answering the housekeeping requests a C++
     /// `zephyrd` peer sends on an established connection.
     ///
@@ -1467,6 +1472,70 @@ impl LevinClient {
 /// `BLOCKS_SYNCHRONIZING_DEFAULT_COUNT`.
 pub const BLOCKS_PER_CHUNK: usize = 20;
 
+/// The structural checks `t_cryptonote_protocol_handler::
+/// handle_response_chain_entry` applies before it trusts a chain entry:
+/// a non-empty id list, consistent start and total heights, a matching
+/// weight array, the `BLOCKS_IDS_SYNCHRONIZING_MAX_COUNT` cap, the
+/// `CRYPTONOTE_MAX_BLOCK_NUMBER` ceiling, and no duplicate ids.
+pub fn validate_chain_response(chain: &ChainResponse) -> Result<(), P2pError> {
+    let ids = &chain.m_block_ids.0;
+    if ids.is_empty() {
+        return Err(P2pError::InvalidChain(
+            "peer returned an empty block id list".to_owned(),
+        ));
+    }
+    let count = ids.len() as u64;
+    if chain.total_height < count || chain.start_height > chain.total_height - count {
+        return Err(P2pError::InvalidChain(
+            "invalid start height, block count, or total height".to_owned(),
+        ));
+    }
+    if !chain.m_block_weights.0.is_empty() && chain.m_block_weights.0.len() != ids.len() {
+        return Err(P2pError::InvalidChain(
+            "block weight array does not match the block id list".to_owned(),
+        ));
+    }
+    if chain.total_height >= CRYPTONOTE_MAX_BLOCK_NUMBER
+        || ids.len() > BLOCKS_IDS_SYNCHRONIZING_MAX_COUNT
+    {
+        return Err(P2pError::InvalidChain(format!(
+            "chain entry with total height {} and {} block ids exceeds the limits",
+            chain.total_height,
+            ids.len()
+        )));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(ids.len());
+    if !ids.iter().all(|id| seen.insert(*id)) {
+        return Err(P2pError::InvalidChain(
+            "duplicate blocks in chain entry response".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// `core_rpc_server::get_block_reward`: the sum of every coinbase output
+/// amount in `uint64_t`, which wraps on overflow in the C++ reference. Zephyr
+/// coinbases mix ZPH and, from HF6, ZSD yield outputs; the RPC `reward` field
+/// is this mixed sum and `block_header_response::rewards` is never filled.
+#[must_use]
+pub fn coinbase_reward(block: &Block) -> u64 {
+    wrapping_amount_sum(
+        block
+            .miner_tx
+            .prefix
+            .vout
+            .iter()
+            .map(|output| output.amount),
+    )
+}
+
+/// `uint64_t` accumulation with C++ wrap around semantics.
+fn wrapping_amount_sum(amounts: impl IntoIterator<Item = u64>) -> u64 {
+    amounts
+        .into_iter()
+        .fold(0_u64, |total, amount| total.wrapping_add(amount))
+}
+
 fn connect_with_timeout(address: &str, timeout: Duration) -> Result<TcpStream, P2pError> {
     let mut last_error = None;
     for resolved in address.to_socket_addrs()? {
@@ -1517,6 +1586,151 @@ mod tests {
             assert_eq!(u32::from(ZephyrCommand::from(id)), id);
         }
         assert_eq!(u32::from(ZephyrCommand::Unknown(42)), 42);
+    }
+
+    fn chain(start: u64, total: u64, ids: Vec<Hash32>, weights: Vec<u64>) -> ChainResponse {
+        ChainResponse {
+            start_height: start,
+            total_height: total,
+            cumulative_difficulty: 0,
+            cumulative_difficulty_top64: 0,
+            m_block_ids: HashList(ids),
+            m_block_weights: U64List(weights),
+            first_block: Bytes::new(),
+        }
+    }
+
+    fn ids(count: usize) -> Vec<Hash32> {
+        (0..count)
+            .map(|i| {
+                let mut id = [0_u8; 32];
+                id[..8].copy_from_slice(&(i as u64).to_le_bytes());
+                id
+            })
+            .collect()
+    }
+
+    /// 05c item 4: the per command limits are C++ `get_max_bytes`, capped by
+    /// the 100 MB packet ceiling, and unknown commands no longer get
+    /// `u64::MAX`.
+    #[test]
+    fn bucket_limits_follow_connection_context_get_max_bytes() {
+        assert_eq!(ZephyrCommand::Handshake.bucket_size_limit(), 65_536);
+        assert_eq!(ZephyrCommand::TimedSync.bucket_size_limit(), 65_536);
+        assert_eq!(ZephyrCommand::Ping.bucket_size_limit(), 4_096);
+        assert_eq!(
+            ZephyrCommand::RequestSupportFlags.bucket_size_limit(),
+            4_096
+        );
+        assert_eq!(
+            ZephyrCommand::RequestGetObjects.bucket_size_limit(),
+            2 * 1024 * 1024
+        );
+        assert_eq!(ZephyrCommand::RequestChain.bucket_size_limit(), 512 * 1024);
+        assert_eq!(
+            ZephyrCommand::ResponseChainEntry.bucket_size_limit(),
+            4 * 1024 * 1024
+        );
+        assert_eq!(
+            ZephyrCommand::ResponseGetObjects.bucket_size_limit(),
+            MAX_PACKET_SIZE
+        );
+        assert_eq!(ZephyrCommand::NewBlock.bucket_size_limit(), MAX_PACKET_SIZE);
+        assert_eq!(
+            ZephyrCommand::Unknown(9_999).bucket_size_limit(),
+            MAX_PACKET_SIZE
+        );
+        let protocol = zephyr_protocol();
+        assert_eq!(protocol.max_packet_size_before_handshake, 256 * 1024);
+        assert_eq!(protocol.max_packet_size, MAX_PACKET_SIZE);
+        // `LevinFraming` decodes with the Cuprate default protocol; it must
+        // stay identical to the explicit Zephyr parameters.
+        assert_eq!(Protocol::default(), protocol);
+    }
+
+    fn header(command: u32, size: u64, flags: u32) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(HEADER_SIZE);
+        bytes.extend_from_slice(&LEVIN_SIGNATURE.to_le_bytes());
+        bytes.extend_from_slice(&size.to_le_bytes());
+        bytes.push(u8::from(flags == LEVIN_REQUEST_FLAGS));
+        bytes.extend_from_slice(&command.to_le_bytes());
+        bytes.extend_from_slice(&0_i32.to_le_bytes());
+        bytes.extend_from_slice(&flags.to_le_bytes());
+        bytes.extend_from_slice(&LEVIN_PROTOCOL_VERSION.to_le_bytes());
+        bytes
+    }
+
+    /// 05c item 4: a hostile peer cannot announce a large bucket before the
+    /// handshake, nor a ping larger than 4 KiB afterwards. Both are rejected
+    /// from the 33 byte header alone, before any body allocation.
+    #[test]
+    fn oversized_buckets_are_rejected_from_the_header() {
+        let mut framing = LevinFraming::default();
+        let pre = header(COMMAND_HANDSHAKE_ID, 300 * 1024, LEVIN_RESPONSE_FLAGS);
+        assert!(matches!(
+            framing.push(&pre),
+            Err(P2pError::Levin(BucketError::BucketExceededMaxSize))
+        ));
+
+        // A command whose own limit is 128 MB is still held to 256 KiB until
+        // a handshake bucket has been seen.
+        let mut framing = LevinFraming::default();
+        let early = header(NOTIFY_NEW_BLOCK_ID, MAX_PACKET_SIZE_BEFORE_HANDSHAKE + 1, 0);
+        assert!(matches!(
+            framing.push(&early),
+            Err(P2pError::Levin(BucketError::BucketExceededMaxSize))
+        ));
+
+        let mut framing = LevinFraming::default();
+        let ping = header(COMMAND_PING_ID, 4_097, LEVIN_REQUEST_FLAGS);
+        assert!(matches!(
+            framing.push(&ping),
+            Err(P2pError::Levin(BucketError::BucketExceededMaxSize))
+        ));
+
+        let mut framing = LevinFraming::default();
+        let chain = header(NOTIFY_RESPONSE_CHAIN_ENTRY_ID, 5 * 1024 * 1024, 0);
+        assert!(matches!(
+            framing.push(&chain),
+            Err(P2pError::Levin(BucketError::BucketExceededMaxSize))
+        ));
+    }
+
+    /// 05c item 4: `m_block_ids` is capped and cross checked exactly like
+    /// `handle_response_chain_entry`.
+    #[test]
+    fn chain_entry_validation_matches_handle_response_chain_entry() {
+        assert!(validate_chain_response(&chain(5, 10, ids(3), Vec::new())).is_ok());
+        assert!(validate_chain_response(&chain(5, 10, ids(3), vec![1, 2, 3])).is_ok());
+        // Empty list.
+        assert!(validate_chain_response(&chain(0, 10, Vec::new(), Vec::new())).is_err());
+        // Total height below the id count, and start beyond total - count.
+        assert!(validate_chain_response(&chain(0, 2, ids(3), Vec::new())).is_err());
+        assert!(validate_chain_response(&chain(8, 10, ids(3), Vec::new())).is_err());
+        // Weight array of the wrong size.
+        assert!(validate_chain_response(&chain(5, 10, ids(3), vec![1])).is_err());
+        // Over the id cap and over the block number ceiling.
+        let big = BLOCKS_IDS_SYNCHRONIZING_MAX_COUNT + 1;
+        assert!(validate_chain_response(&chain(0, big as u64, ids(big), Vec::new())).is_err());
+        assert!(validate_chain_response(&chain(
+            0,
+            CRYPTONOTE_MAX_BLOCK_NUMBER,
+            ids(1),
+            Vec::new()
+        ))
+        .is_err());
+        // Duplicate ids.
+        let mut duplicated = ids(3);
+        duplicated[2] = duplicated[0];
+        assert!(validate_chain_response(&chain(0, 10, duplicated, Vec::new())).is_err());
+    }
+
+    /// 05c item 8: `reward` is the C++ `get_block_reward` sum, which wraps.
+    #[test]
+    fn coinbase_reward_wraps_like_get_block_reward() {
+        assert_eq!(wrapping_amount_sum([u64::MAX, 5]), 4);
+        assert_eq!(wrapping_amount_sum([7, 5]), 12);
+        assert_eq!(wrapping_amount_sum([]), 0);
     }
 
     #[test]

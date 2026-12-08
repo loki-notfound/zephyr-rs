@@ -15,6 +15,7 @@ pub mod asset;
 pub mod codec;
 pub mod hardforks;
 pub mod hash;
+pub mod hex;
 pub mod network;
 pub mod rct;
 pub mod types;
@@ -30,6 +31,7 @@ pub use hardforks::{
     HF_VERSION_V5, HF_VERSION_V6, HF_VERSION_V7, YIELD_FORK_HEIGHT,
 };
 pub use hash::{cn_fast_hash, hash_three, tree_hash, Hash, NULL_HASH};
+pub use hex::{decode_hex, decode_hex_array, hex_nibble};
 pub use network::{Network, NetworkConfig};
 pub use types::{
     pricing_record_size, Block, BlockHeader, Signature, Transaction, TransactionPrefix, TxIn,

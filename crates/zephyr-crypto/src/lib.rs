@@ -623,18 +623,11 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Decode a lower-case or upper-case hex string.
+///
+/// Decoding is strict: an odd length or any character outside `[0-9a-fA-F]`
+/// (including a `+` sign) is rejected.
 pub fn from_hex(value: &str) -> Result<Vec<u8>, CryptoError> {
-    if value.len() % 2 != 0 {
-        return Err(CryptoError::InvalidHex);
-    }
-    value
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let text = core::str::from_utf8(pair).map_err(|_| CryptoError::InvalidHex)?;
-            u8::from_str_radix(text, 16).map_err(|_| CryptoError::InvalidHex)
-        })
-        .collect()
+    zephyr_primitives::decode_hex(value).ok_or(CryptoError::InvalidHex)
 }
 
 #[cfg(test)]

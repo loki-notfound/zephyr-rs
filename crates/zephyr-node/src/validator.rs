@@ -19,7 +19,7 @@
 //! [`BlockValidator::with_pow`]. The repository does not ship a RandomX backend
 //! yet; the trait is the exact seam where one plugs in.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use thiserror::Error;
 use zephyr_djed::{
@@ -963,6 +963,8 @@ impl BlockValidator {
         running_delta: ReserveDelta,
     ) -> Result<TxOutcome, ValidationError> {
         let tx_hex = crate::storage::to_hex(tx_hash);
+        check_typed_rct(tx)
+            .map_err(|reason| ValidationError::Transaction(tx_hex.clone(), reason.to_owned()))?;
         let audit = classify_assets(tx)
             .map_err(|reason| ValidationError::Transaction(tx_hex.clone(), reason.to_owned()))?;
         let source = audit.source;
@@ -1143,6 +1145,21 @@ fn expected_minted(
     })
 }
 
+/// Require the Bulletproof+ RingCT sections to decode with their typed
+/// layout, as C++ `serialize_rctsig_prunable` does while parsing.
+///
+/// `Transaction::from_bytes` keeps the prunable section opaque, so without
+/// this check a truncated or padded prunable section from a peer would be
+/// committed even though the reference node cannot deserialize it. Legacy
+/// RingCT types keep their verbatim prunable bytes.
+fn check_typed_rct(tx: &Transaction) -> Result<(), &'static str> {
+    if tx.rct_type() == Some(zephyr_primitives::types::rct_type::BULLETPROOF_PLUS) {
+        tx.rct()
+            .map_err(|_| "malformed Bulletproof+ RingCT sections")?;
+    }
+    Ok(())
+}
+
 /// Asset tags and their typed form for one transaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AssetAudit {
@@ -1158,14 +1175,16 @@ struct AssetAudit {
 /// legacy spelling (`ZEPH`) from the current spelling (`ZPH`) even though both
 /// decode to the same [`Asset`].
 fn classify_assets(tx: &Transaction) -> Result<AssetAudit, &'static str> {
-    let mut sources = BTreeSet::new();
+    // Every tag is kept together with its parsed asset, so no later step has
+    // to re-parse and nothing below can panic on untrusted input.
+    let mut sources: BTreeMap<String, Asset> = BTreeMap::new();
     for input in &tx.prefix.vin {
         match input {
             TxIn::Gen { .. } => return Err("txin_gen is only allowed in the coinbase"),
             TxIn::Key { asset_type, .. } => {
                 let text = std::str::from_utf8(asset_type).map_err(|_| "invalid asset utf-8")?;
-                Asset::parse_any(text).ok_or("unknown source asset")?;
-                sources.insert(text.to_owned());
+                let asset = Asset::parse_any(text).ok_or("unknown source asset")?;
+                sources.insert(text.to_owned(), asset);
             }
             TxIn::ToScript { .. } | TxIn::ToScriptHash { .. } => {
                 return Err("script inputs are not supported");
@@ -1175,30 +1194,30 @@ fn classify_assets(tx: &Transaction) -> Result<AssetAudit, &'static str> {
     if sources.len() != 1 {
         return Err("transaction must have exactly one source asset");
     }
-    let source_tag = sources.into_iter().next().expect("source set is non-empty");
-    let source = Asset::parse_any(&source_tag).expect("source asset was parsed above");
+    let (source_tag, source) = sources
+        .pop_first()
+        .ok_or("transaction must have exactly one source asset")?;
 
-    let mut destinations = BTreeSet::new();
+    let mut destinations: BTreeMap<String, Asset> = BTreeMap::new();
     for output in &tx.prefix.vout {
         match &output.target {
             TxOutTarget::TaggedKey { asset_type, .. } => {
                 let text = std::str::from_utf8(asset_type).map_err(|_| "invalid asset utf-8")?;
-                Asset::parse_any(text).ok_or("unknown destination asset")?;
-                destinations.insert(text.to_owned());
+                let asset = Asset::parse_any(text).ok_or("unknown destination asset")?;
+                destinations.insert(text.to_owned(), asset);
             }
             TxOutTarget::ToScript(_) | TxOutTarget::ToScriptHash(_) => {
                 return Err("script outputs are not supported");
             }
         }
     }
-    let destination_tag = match destinations.len() {
+    let (destination_tag, destination) = match destinations.len() {
         0 => return Err("transaction has no destination asset"),
         1 => {
             let only = destinations
-                .into_iter()
-                .next()
-                .expect("destination set is non-empty");
-            if Asset::parse_any(&only) != Some(source) {
+                .pop_first()
+                .ok_or("transaction has no destination asset")?;
+            if only.1 != source {
                 // A single destination that differs from the source is a
                 // conversion without change, which the reference rejects.
                 return Err("conversion without change is not allowed");
@@ -1206,21 +1225,16 @@ fn classify_assets(tx: &Transaction) -> Result<AssetAudit, &'static str> {
             only
         }
         2 => {
-            if !destinations
-                .iter()
-                .any(|tag| Asset::parse_any(tag) == Some(source))
-            {
+            if !destinations.values().any(|asset| *asset == source) {
                 return Err("conversion outputs must include the source asset");
             }
             destinations
                 .into_iter()
-                .find(|tag| Asset::parse_any(tag) != Some(source))
-                .expect("two destinations include the source")
+                .find(|(_, asset)| *asset != source)
+                .ok_or("conversion outputs must include a destination asset")?
         }
         _ => return Err("transaction has too many destination assets"),
     };
-    let destination =
-        Asset::parse_any(&destination_tag).expect("destination asset was parsed above");
     Ok(AssetAudit {
         source,
         destination,
@@ -1314,3 +1328,102 @@ pub fn ma_ratio(supply: &CirculatingSupply, pricing_record: &PricingRecord) -> f
 
 /// Empty hash constant re-exported for replay tooling.
 pub const EMPTY_HASH: Hash32 = NULL_HASH;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zephyr_primitives::{TransactionPrefix, TxOut};
+
+    fn tx(inputs: &[&str], outputs: &[&str]) -> Transaction {
+        Transaction {
+            prefix: TransactionPrefix {
+                version: 2,
+                unlock_time: 0,
+                vin: inputs
+                    .iter()
+                    .map(|asset| TxIn::Key {
+                        amount: 0,
+                        asset_type: asset.as_bytes().to_vec(),
+                        key_offsets: vec![1],
+                        k_image: [7_u8; 32],
+                    })
+                    .collect(),
+                vout: outputs
+                    .iter()
+                    .map(|asset| TxOut {
+                        amount: 0,
+                        target: TxOutTarget::TaggedKey {
+                            key: [9_u8; 32],
+                            asset_type: asset.as_bytes().to_vec(),
+                            view_tag: 0,
+                        },
+                    })
+                    .collect(),
+                extra: Vec::new(),
+                pricing_record_height: 0,
+                amount_burnt: 0,
+                amount_minted: 0,
+            },
+            signatures: Vec::new(),
+            rct_base: vec![rct_type_bpp()],
+            rct_prunable: Vec::new(),
+        }
+    }
+
+    fn rct_type_bpp() -> u8 {
+        zephyr_primitives::types::rct_type::BULLETPROOF_PLUS
+    }
+
+    /// 05c item 6: `classify_assets` used `expect` on paths 05c believed
+    /// unreachable. Two destination tags that both alias the source asset
+    /// (legacy `ZEPH` and current `ZPH`) reached the
+    /// "two destinations include the source" `expect` and panicked. Every
+    /// malformed shape must now be an ordinary rejection.
+    #[test]
+    fn classify_assets_never_panics_on_alias_tags() {
+        assert_eq!(
+            classify_assets(&tx(&["ZPH"], &["ZEPH", "ZPH"])),
+            Err("conversion outputs must include a destination asset")
+        );
+        assert!(classify_assets(&tx(&["ZPH", "ZEPH"], &["ZPH"])).is_err());
+        assert!(classify_assets(&tx(&[], &["ZPH"])).is_err());
+        assert!(classify_assets(&tx(&["ZPH"], &[])).is_err());
+        assert!(classify_assets(&tx(&["ZPH"], &["ZSD"])).is_err());
+        assert!(classify_assets(&tx(&["ZPH"], &["ZSD", "ZRS"])).is_err());
+        assert!(classify_assets(&tx(&["ZPH"], &["ZPH", "ZSD", "ZRS"])).is_err());
+        assert!(classify_assets(&tx(&["\u{ff}"], &["ZPH"])).is_err());
+        assert!(classify_assets(&tx(&["NOPE"], &["ZPH"])).is_err());
+    }
+
+    /// A Bulletproof+ transaction whose prunable section does not decode
+    /// is rejected before it can be committed.
+    #[test]
+    fn malformed_bulletproof_plus_prunable_is_rejected() {
+        let mut malformed = tx(&["ZPH"], &["ZPH"]);
+        malformed.rct_prunable = vec![1, 2, 3];
+        assert_eq!(
+            check_typed_rct(&malformed),
+            Err("malformed Bulletproof+ RingCT sections")
+        );
+        let mut legacy = malformed.clone();
+        legacy.rct_base = vec![zephyr_primitives::types::rct_type::CLSAG];
+        assert_eq!(check_typed_rct(&legacy), Ok(()));
+    }
+
+    #[test]
+    fn classify_assets_accepts_the_valid_shapes() {
+        let transfer = classify_assets(&tx(&["ZPH"], &["ZPH"])).unwrap();
+        assert_eq!(
+            (transfer.source, transfer.destination),
+            (Asset::Zph, Asset::Zph)
+        );
+        let mint = classify_assets(&tx(&["ZPH"], &["ZSD", "ZPH"])).unwrap();
+        assert_eq!((mint.source, mint.destination), (Asset::Zph, Asset::Zsd));
+        assert_eq!(mint.destination_tag, "ZSD");
+        let audit = classify_assets(&tx(&["ZEPH"], &["ZPH"]));
+        // A legacy source with the current spelling is the audit shape.
+        let audit = audit.unwrap();
+        assert_eq!(audit.source_tag, "ZEPH");
+        assert_eq!(audit.destination_tag, "ZPH");
+    }
+}

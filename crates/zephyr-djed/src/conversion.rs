@@ -161,23 +161,39 @@ pub fn converted_amount(
     }
 }
 
+/// `PRICING_RECORD_VALID_BLOCKS` from `cryptonote_config.h`.
+pub const PRICING_RECORD_VALID_BLOCKS: u64 = 10;
+
 /// `tx_pr_height_valid`.
+///
+/// The C++ helper evaluates `current_height - PRICING_RECORD_VALID_BLOCKS`
+/// in `uint64_t`. Below height ten that subtraction wraps to a value larger
+/// than any `pr_height`, so the reference rejects every conversion there.
+/// A saturating subtraction would instead accept them and fork from C++;
+/// `checked_sub` reproduces the wrapped comparison without overflowing.
 #[must_use]
 pub fn tx_pr_height_valid(current_height: u64, pr_height: u64) -> bool {
     if pr_height >= current_height {
         return false;
     }
-    !(current_height.saturating_sub(10) > pr_height)
+    match current_height.checked_sub(PRICING_RECORD_VALID_BLOCKS) {
+        Some(oldest) => oldest <= pr_height,
+        None => false,
+    }
 }
 
-/// Multiply `amount` by `rate` and divide by `COIN`, returning zero when the
-/// intermediate product would overflow `u128`. This mirrors the C++ overflow
-/// guards while keeping the arithmetic checked.
+/// Multiply `amount` by `rate` and divide by `COIN` exactly like the HF11
+/// C++ conversion helpers.
+///
+/// `boost::multiprecision::uint128_t` is unchecked, so `amount_128 *
+/// rate_128` wraps modulo `2^128` before the division and only the trailing
+/// `> UINT64_MAX` guard maps a result to zero. `ZEPH-CSB-001` documents this
+/// wrap and fixes it only from a future HF12; live HF11 consensus (and
+/// therefore this function) must keep it. Returning zero on a `u128`
+/// overflow instead, as an earlier revision did, rejects conversions the
+/// reference accepts.
 fn scaled_amount(amount: u128, rate: u128) -> u64 {
-    match amount.checked_mul(rate) {
-        Some(product) => to_u64(product / u128::from(COIN)),
-        None => 0,
-    }
+    to_u64(amount.wrapping_mul(rate) / u128::from(COIN))
 }
 
 /// `zeph_to_zephrsv`.
@@ -473,26 +489,37 @@ fn reserve_ratio_satisfied_integer(
         ));
     }
 
-    let assets_spot = assets * i128::from(pr.spot);
+    // `int128_t` in Boost is a signed magnitude type with a 128 bit
+    // magnitude and unchecked overflow. `assets` is non-negative here, so
+    // `assets * pr.spot` is the magnitude product modulo `2^128`, which a
+    // two's complement `i128` cannot hold above `2^127`.
+    let assets_spot = (assets as u128).wrapping_mul(u128::from(pr.spot));
     if assets != 0 && assets_spot == 0 {
         return Err(DjedError::Arithmetic("error calculating assets"));
     }
-    if liabilities == 0 {
-        return Ok(());
-    }
-    let ratio_spot = assets_spot / liabilities;
-    let ratio_ma = i128::from(moving_average_reserve_ratio(history, ratio_spot as u64));
-    if ratio_spot < 0 || ratio_ma < 0 {
-        return Err(DjedError::Arithmetic("reserve ratio would be negative"));
-    }
+    // With no liabilities the C++ code assigns
+    // `std::numeric_limits<int128_t>::infinity()` to both ratios. Boost
+    // integer types have no infinity and return zero
+    // (`cpp_int/limits.hpp`), so both ratios are zero and the per type
+    // checks below still run: MINT_STABLE and REDEEM_RESERVE are rejected,
+    // MINT_RESERVE is allowed by the stable coin threshold, and
+    // REDEEM_STABLE only needs non-zero assets.
+    let (ratio_spot, ratio_ma) = if liabilities == 0 {
+        (0_u128, 0_u128)
+    } else {
+        let ratio_spot = assets_spot / liabilities as u128;
+        // `(uint64_t)reserve_ratio_spot` keeps the low 64 bits.
+        let ratio_ma = u128::from(moving_average_reserve_ratio(history, ratio_spot as u64));
+        (ratio_spot, ratio_ma)
+    };
     match tx_type {
         TransactionType::MintStable => {
-            if ratio_spot < i128::from(RESERVE_RATIO_MIN) {
+            if ratio_spot < u128::from(RESERVE_RATIO_MIN) {
                 return Err(DjedError::Arithmetic(
                     "spot reserve ratio below minimum 4.0",
                 ));
             }
-            if ratio_ma < i128::from(RESERVE_RATIO_MIN) {
+            if ratio_ma < u128::from(RESERVE_RATIO_MIN) {
                 return Err(DjedError::Arithmetic("MA reserve ratio below minimum 4.0"));
             }
             Ok(())
@@ -507,23 +534,23 @@ fn reserve_ratio_satisfied_integer(
             if liabilities < i128::from(RESERVE_MINT_STABLE_THRESHOLD) {
                 return Ok(());
             }
-            if ratio_spot >= i128::from(RESERVE_RATIO_MAX) {
+            if ratio_spot >= u128::from(RESERVE_RATIO_MAX) {
                 return Err(DjedError::Arithmetic(
                     "spot reserve ratio above maximum 8.0",
                 ));
             }
-            if ratio_ma >= i128::from(RESERVE_RATIO_MAX) {
+            if ratio_ma >= u128::from(RESERVE_RATIO_MAX) {
                 return Err(DjedError::Arithmetic("MA reserve ratio above maximum 8.0"));
             }
             Ok(())
         }
         TransactionType::RedeemReserve => {
-            if ratio_spot < i128::from(RESERVE_RATIO_MIN) {
+            if ratio_spot < u128::from(RESERVE_RATIO_MIN) {
                 return Err(DjedError::Arithmetic(
                     "spot reserve ratio below minimum 4.0",
                 ));
             }
-            if ratio_ma < i128::from(RESERVE_RATIO_MIN) {
+            if ratio_ma < u128::from(RESERVE_RATIO_MIN) {
                 return Err(DjedError::Arithmetic("MA reserve ratio below minimum 4.0"));
             }
             Ok(())

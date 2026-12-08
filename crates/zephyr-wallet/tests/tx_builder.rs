@@ -550,3 +550,79 @@ fn locked_outputs_and_insufficient_funds_are_refused() {
     req.blockchain_height = 105;
     assert!(builder.transfer(&req, &mut chain).is_err());
 }
+
+/// `ZEPH-SB-006`: C++ `genRctSimple` bound a reference to `amount_keys[0]`
+/// when a transaction had no outputs. The Rust builder must refuse an empty
+/// destination list with an error, never index into it.
+#[test]
+fn zeph_sb_006_empty_destinations_are_refused_without_panicking() {
+    let mut chain = MockChain::new();
+    let mut sender = Wallet::new(140);
+    chain.fund(&mut sender, Asset::Zph, 5 * COIN, 61, 0);
+    let builder = TxBuilder::new(&sender.scanner, &sender.tracker).unwrap();
+    for (source, destination) in [(Asset::Zph, Asset::Zph), (Asset::Zph, Asset::Zsd)] {
+        let req = request(source, destination, Vec::new());
+        assert!(builder.transfer(&req, &mut chain).is_err());
+    }
+}
+
+/// A daemon that answers `get_outs` with duplicated global indices (two
+/// different keys for one index).
+struct DuplicatingChain(MockChain);
+
+impl OutputSource for DuplicatingChain {
+    fn rct_offsets(&mut self, asset: Asset) -> Result<Vec<u64>, WalletError> {
+        self.0.rct_offsets(asset)
+    }
+
+    fn ring_members(
+        &mut self,
+        asset: Asset,
+        asset_indices: &[u64],
+    ) -> Result<Vec<RingMember>, WalletError> {
+        let mut members = self.0.ring_members(asset, asset_indices)?;
+        let reused = members
+            .iter()
+            .map(|member| member.global_index)
+            .find(|index| *index % 2 == 1)
+            .unwrap_or(1);
+        for member in &mut members {
+            if member.global_index % 2 == 1 {
+                member.global_index = reused;
+            }
+        }
+        Ok(members)
+    }
+}
+
+/// Ground truth `SB-015` (`wallet2::get_outs`): every ring member must have a
+/// distinct global index, whatever the daemon returns. Otherwise a ring
+/// carries a zero relative offset, which marks the transaction as built by a
+/// manipulated wallet and is rejected by the network.
+#[test]
+fn rings_never_repeat_a_global_index_from_a_hostile_daemon() {
+    let mut chain = DuplicatingChain(MockChain::new());
+    let mut sender = Wallet::new(150);
+    chain.0.fund(&mut sender, Asset::Zph, 5 * COIN, 71, 0);
+    let receiver = Wallet::new(160);
+    let req = request(
+        Asset::Zph,
+        Asset::Zph,
+        vec![Destination {
+            address: receiver.address(),
+            amount: COIN,
+        }],
+    );
+    let builder = TxBuilder::new(&sender.scanner, &sender.tracker).unwrap();
+    // Half of the decoys stay distinct, which is plenty to fill a ring.
+    let built = builder
+        .transfer(&req, &mut chain)
+        .expect("enough distinct decoys remain");
+    for input in &built.tx.prefix.vin {
+        let TxIn::Key { key_offsets, .. } = input else {
+            panic!("RingCT inputs are key inputs");
+        };
+        assert_eq!(key_offsets.len(), DEFAULT_RING_SIZE);
+        assert!(key_offsets.iter().skip(1).all(|offset| *offset != 0));
+    }
+}

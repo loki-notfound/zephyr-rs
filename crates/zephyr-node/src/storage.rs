@@ -1066,18 +1066,13 @@ pub fn to_hex(bytes: &[u8]) -> String {
 }
 
 /// Decode a hex string.
+///
+/// Decoding is strict: an odd length or any character outside `[0-9a-fA-F]`
+/// (including the `+` sign `from_str_radix` would accept) is rejected.
 pub fn from_hex(value: &str) -> Result<Vec<u8>, NodeError> {
     if value.len() % 2 != 0 {
         return Err(NodeError::BadRequest("odd hex length".to_owned()));
     }
-    value
-        .as_bytes()
-        .chunks_exact(2)
-        .map(|pair| {
-            let text = std::str::from_utf8(pair)
-                .map_err(|_| NodeError::BadRequest("invalid utf-8".to_owned()))?;
-            u8::from_str_radix(text, 16)
-                .map_err(|_| NodeError::BadRequest("invalid hex".to_owned()))
-        })
-        .collect()
+    zephyr_primitives::decode_hex(value)
+        .ok_or_else(|| NodeError::BadRequest("invalid hex".to_owned()))
 }

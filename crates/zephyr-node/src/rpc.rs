@@ -34,7 +34,7 @@ use zephyr_oracle::PricingRecord;
 use zephyr_primitives::hardforks::schedule;
 use zephyr_primitives::{fork_height_for_version, fork_version_for_height, Network};
 
-use crate::difficulty::{self, DIFFICULTY_TARGET_V2, DIFFICULTY_WINDOW_V2, REWARD_BLOCKS_WINDOW};
+use crate::difficulty::{self, DIFFICULTY_TARGET_V2, REWARD_BLOCKS_WINDOW};
 use crate::storage::{from_hex, to_hex, NodeError, NodeStore};
 
 /// JSON-RPC and core RPC error codes, from
@@ -52,6 +52,10 @@ pub mod error_code {
     pub const PARSE_ERROR: i64 = -32700;
 }
 
+/// `RESTRICTED_TRANSACTIONS_COUNT` in `core_rpc_server.cpp`: the most
+/// transaction hashes a restricted `get_transactions` call may request. This
+/// server always runs in restricted mode.
+pub const RESTRICTED_TRANSACTIONS_COUNT: usize = 100;
 /// The number of seconds in the block timestamp median window,
 /// `BLOCKCHAIN_TIMESTAMP_CHECK_WINDOW`.
 const TIMESTAMP_CHECK_WINDOW: u64 = 60;
@@ -446,6 +450,14 @@ impl<'a> RpcContext<'a> {
             .get("txs_hashes")
             .and_then(Value::as_array)
             .ok_or_else(|| RpcError::bad_request("txs_hashes is required"))?;
+        if hashes.len() > RESTRICTED_TRANSACTIONS_COUNT {
+            // `on_get_transactions` answers with this status and no data.
+            return Ok(json!({
+                "status": "Too many transactions requested in restricted mode",
+                "untrusted": false,
+                "txs": [],
+            }));
+        }
         let mut transactions = Vec::with_capacity(hashes.len());
         for hash in hashes {
             let text = hash
@@ -583,31 +595,10 @@ impl<'a> RpcContext<'a> {
 
     /// Difficulty the C++ node would use for the block after the tip.
     fn next_difficulty(&self) -> Result<u128, RpcError> {
-        if let Some(fixed) = self.fixed_difficulty {
-            return Ok(u128::from(fixed));
-        }
-        let chain_height = self.store.chain_height()?;
-        if chain_height == 0 {
-            return Ok(1);
-        }
-        let mut offset = chain_height.saturating_sub(DIFFICULTY_WINDOW_V2 as u64);
-        if offset == 0 {
-            offset = 1;
-        }
-        if offset >= chain_height {
-            return Ok(1);
-        }
-        let metas = self.store.meta_range(offset, chain_height - 1)?;
-        let timestamps: Vec<u64> = metas.iter().map(|meta| meta.timestamp).collect();
-        let cumulative: Vec<u128> = metas
-            .iter()
-            .map(|meta| meta.cumulative_difficulty)
-            .collect();
-        Ok(u128::from(difficulty::next_difficulty(
-            &timestamps,
-            &cumulative,
-            DIFFICULTY_TARGET_V2,
-        )))
+        Ok(u128::from(difficulty::next_difficulty_for_store(
+            self.store,
+            self.fixed_difficulty,
+        )?))
     }
 
     /// `Blockchain::get_adjusted_time` for the current chain height.

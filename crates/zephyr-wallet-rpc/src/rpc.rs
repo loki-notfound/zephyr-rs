@@ -578,8 +578,16 @@ fn get_accounts(
             continue;
         }
         let map = wallet.balance_per_subaddress(Asset::Zph, account);
-        let balance: u64 = map.values().map(|entry| entry.balance).sum();
-        let unlocked: u64 = map.values().map(|entry| entry.unlocked).sum();
+        // Saturating, like every other balance total: a crafted wallet file
+        // must not be able to overflow (and in debug builds panic) here.
+        let balance = map
+            .values()
+            .map(|entry| entry.balance)
+            .fold(0_u64, u64::saturating_add);
+        let unlocked = map
+            .values()
+            .map(|entry| entry.unlocked)
+            .fold(0_u64, u64::saturating_add);
         total = total.saturating_add(balance);
         total_unlocked = total_unlocked.saturating_add(unlocked);
         accounts.push(json!({
