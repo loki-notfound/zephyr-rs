@@ -107,18 +107,15 @@ uint64_t zeph_to_zephrsv(uint64_t amount, const pricing_record& pr, uint8_t hf_v
 uint64_t zephrsv_to_zeph(uint64_t amount, const pricing_record& pr, uint8_t hf_version) {
   uint128_t amount_128 = amount;
   uint128_t reserve_coin_price = std::min(pr.reserve, pr.reserve_ma);
-  uint128_t rate_128 = COIN;
-  rate_128 *= COIN;
-  rate_128 /= reserve_coin_price;
   uint128_t conversion_fee = 0;
   if (hf_version >= 5) {
-    conversion_fee = rate_128 / 100;
+    conversion_fee = reserve_coin_price / 100;       // 1% fee
   } else {
-    conversion_fee = (rate_128 * 2) / 100;
+    conversion_fee = (reserve_coin_price * 2) / 100; // 2% fee
   }
-  rate_128 -= conversion_fee;
-  rate_128 -= (rate_128 % 10000);
-  uint128_t reserve_amount_128 = amount_128 * rate_128;
+  reserve_coin_price -= conversion_fee;
+  reserve_coin_price -= (reserve_coin_price % 10000);
+  uint128_t reserve_amount_128 = amount_128 * reserve_coin_price;
   reserve_amount_128 /= COIN;
   return to_u64(reserve_amount_128);
 }

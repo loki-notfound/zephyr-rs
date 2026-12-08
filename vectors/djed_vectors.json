@@ -21,7 +21,7 @@
         "zeph_to_asset_fee": 8838183000000,
         "zeph_to_zephrsv": 164378528000000,
         "zeph_to_zephusd": 8767448000000,
-        "zephrsv_to_zeph": 164573510000000,
+        "zephrsv_to_zeph": 59553934000000,
         "zephusd_to_zeph": 1130322721000000,
         "zephusd_to_zyield": 47527802000000,
         "zyield_to_zephusd": 209982567000000
@@ -2950,7 +2950,7 @@
         "zeph_to_asset_fee": 220458551,
         "zeph_to_zephrsv": 218253965,
         "zeph_to_zephusd": 11011903,
-        "zephrsv_to_zeph": 222222220,
+        "zephrsv_to_zeph": 67222221,
         "zephusd_to_zeph": 1368999987,
         "zephusd_to_zyield": 58676298,
         "zyield_to_zephusd": 259237734
@@ -5879,7 +5879,7 @@
         "zeph_to_asset_fee": 88183417,
         "zeph_to_zephrsv": 1763668424,
         "zeph_to_zephusd": 86419753,
-        "zephrsv_to_zeph": 1759820424,
+        "zephrsv_to_zeph": 532345679,
         "zephusd_to_zeph": 10743703703,
         "zephusd_to_zyield": 469410390,
         "zyield_to_zephusd": 2073901896
@@ -8808,7 +8808,7 @@
         "zeph_to_asset_fee": 1,
         "zeph_to_zephrsv": 1,
         "zeph_to_zephusd": 0,
-        "zephrsv_to_zeph": 1,
+        "zephrsv_to_zeph": 0,
         "zephusd_to_zeph": 11,
         "zephusd_to_zyield": 0,
         "zyield_to_zephusd": 2

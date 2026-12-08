@@ -18,5 +18,10 @@ thiserror.workspace = true
 zephyr-oracle.workspace = true
 zephyr-primitives.workspace = true
 
+[dev-dependencies]
+proptest = "1"
+serde_json.workspace = true
+zephyr-oracle.workspace = true
+
 [lints]
 workspace = true
