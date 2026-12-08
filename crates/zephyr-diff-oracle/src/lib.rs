@@ -223,6 +223,21 @@ pub struct HeaderVector {
     pub reward: u64,
     /// Embedded pricing record.
     pub pricing_record: PricingRecord,
+    /// Coinbase transaction hash, used to rebuild the block hashing blob.
+    #[serde(default)]
+    pub miner_tx_hash: String,
+    /// Proof of work nonce.
+    #[serde(default)]
+    pub nonce: u32,
+    /// Difficulty contribution reported by the reference node.
+    #[serde(default)]
+    pub difficulty: u64,
+    /// Cumulative difficulty reported by the reference node.
+    #[serde(default)]
+    pub cumulative_difficulty: u64,
+    /// Wide cumulative difficulty in hexadecimal.
+    #[serde(default)]
+    pub wide_cumulative_difficulty: String,
 }
 
 /// Live `get_reserve_info` snapshot.

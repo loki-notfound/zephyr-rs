@@ -6,19 +6,27 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Pure Rust Zephyr node storage and restricted JSON-RPC surface"
+description = "Pure Rust Zephyr node storage, consensus replay, and restricted JSON-RPC surface"
 
 [features]
 default = ["std"]
-std = ["zephyr-oracle/std", "zephyr-primitives/std"]
+std = ["zephyr-djed/std", "zephyr-oracle/std", "zephyr-primitives/std"]
+# Enables the proof of work verification path. A RandomX backend must be
+# installed with BlockValidator::with_pow; the default build skips PoW so that
+# golden header, oracle, and Djed replay stays fast and independent of RandomX.
+pow-verify = []
 
 [dependencies]
 redb.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+zephyr-djed.workspace = true
 zephyr-oracle.workspace = true
 zephyr-primitives.workspace = true
+
+[dev-dependencies]
+zephyr-diff-oracle.workspace = true
 
 [lints]
 workspace = true

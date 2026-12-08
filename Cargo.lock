@@ -685,6 +685,8 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "zephyr-diff-oracle",
+ "zephyr-djed",
  "zephyr-oracle",
  "zephyr-primitives",
 ]
