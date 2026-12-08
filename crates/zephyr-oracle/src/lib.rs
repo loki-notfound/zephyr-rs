@@ -2,14 +2,16 @@
 //!
 //! The C++ reference serialises a pricing record as a fixed-size packed byte
 //! blob selected by hard-fork version. The canonical signed message is a tiny
-//! JSON object, not the full record.
+//! JSON object, not the full record. Signature verification is a pure Rust
+//! RSA-512 PKCS#1 v1.5 SHA-256 implementation.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use rsa::pkcs8::DecodePublicKey;
-use rsa::{Pkcs1v15Sign, RsaPublicKey};
+mod payload;
+mod rules;
+mod verify;
+
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use thiserror::Error;
 use zephyr_primitives::hardforks::{HF_VERSION_DJED, HF_VERSION_PR_UPDATE, HF_VERSION_V6};
 
@@ -67,7 +69,7 @@ impl PricingRecordVersion {
 }
 
 /// Errors returned by oracle helpers.
-#[derive(Debug, Error)]
+#[derive(Debug, Error, PartialEq, Eq)]
 pub enum OracleError {
     /// Input was shorter than the selected record version.
     #[error("pricing record needs {expected} bytes, got {actual}")]
@@ -288,23 +290,13 @@ impl PricingRecord {
     /// `pricing_record::verifySignature`.
     #[must_use]
     pub fn canonical_message(&self, hf_version: u8) -> String {
-        if hf_version <= HF_VERSION_PR_UPDATE {
-            format!(
-                "{{\"spot\":{},\"moving_average\":{},\"timestamp\":{}}}",
-                self.spot, self.moving_average, self.timestamp
-            )
-        } else {
-            format!(
-                "{{\"spot\":{},\"timestamp\":{}}}",
-                self.spot, self.timestamp
-            )
-        }
+        payload::canonical_message(self.spot, self.moving_average, self.timestamp, hf_version)
     }
 
     /// SHA-256 of the canonical signed message.
     #[must_use]
     pub fn canonical_digest(&self, hf_version: u8) -> [u8; 32] {
-        Sha256::digest(self.canonical_message(hf_version).as_bytes()).into()
+        payload::canonical_digest(&self.canonical_message(hf_version))
     }
 
     /// Verify the stored signature against a PEM encoded RSA public key.
@@ -313,11 +305,11 @@ impl PricingRecord {
         public_key_pem: &str,
         hf_version: u8,
     ) -> Result<(), OracleError> {
-        let key = RsaPublicKey::from_public_key_pem(public_key_pem)
-            .map_err(|error| OracleError::InvalidPublicKey(error.to_string()))?;
-        let digest = self.canonical_digest(hf_version);
-        key.verify(Pkcs1v15Sign::new::<Sha256>(), &digest, &self.signature)
-            .map_err(|_| OracleError::InvalidSignature)
+        verify::verify_signature(
+            public_key_pem,
+            self.canonical_message(hf_version).as_bytes(),
+            &self.signature,
+        )
     }
 
     /// True when every field is zero, matching `pricing_record::empty`.
@@ -326,39 +318,17 @@ impl PricingRecord {
         *self == Self::default()
     }
 
-    /// True when any of the six base rates is zero.
+    /// True when any rate required by `hf_version` is zero.
     #[must_use]
     pub fn has_missing_rates(&self, hf_version: u8) -> bool {
-        let missing = self.spot == 0
-            || self.moving_average == 0
-            || self.stable == 0
-            || self.stable_ma == 0
-            || self.reserve == 0
-            || self.reserve_ma == 0;
-        if hf_version <= HF_VERSION_DJED {
-            missing
-        } else if hf_version <= HF_VERSION_PR_UPDATE {
-            missing || self.reserve_ratio == 0
-        } else if hf_version == 5 {
-            missing || self.reserve_ratio == 0 || self.reserve_ratio_ma == 0
-        } else {
-            missing
-                || self.reserve_ratio == 0
-                || self.reserve_ratio_ma == 0
-                || self.yield_price == 0
-        }
+        rules::has_missing_rates(self, hf_version)
     }
 
     /// True when the essential spot, stable, reserve, and reserve-ratio rates
     /// are present, matching `pricing_record::has_essential_rates`.
     #[must_use]
     pub fn has_essential_rates(&self, hf_version: u8) -> bool {
-        let essential = self.spot != 0 && self.stable != 0 && self.reserve != 0;
-        if hf_version <= HF_VERSION_DJED {
-            essential
-        } else {
-            essential && self.reserve_ratio != 0
-        }
+        rules::has_essential_rates(self, hf_version)
     }
 
     /// Validate the record for inclusion in a block, matching
@@ -370,32 +340,7 @@ impl PricingRecord {
         block_timestamp: u64,
         previous_block_timestamp: u64,
     ) -> Result<(), OracleError> {
-        if hf_version < HF_VERSION_DJED && !self.is_empty() {
-            return Err(OracleError::Malformed(
-                "pre-Djed block carries a non-empty pricing record".to_owned(),
-            ));
-        }
-        if self.is_empty() {
-            return Ok(());
-        }
-        if self.has_missing_rates(hf_version)
-            && (hf_version < HF_VERSION_PR_UPDATE || !self.has_essential_rates(hf_version))
-        {
-            return Err(OracleError::Malformed(
-                "pricing record has missing rates".to_owned(),
-            ));
-        }
-        if self.timestamp > block_timestamp + 120 {
-            return Err(OracleError::Malformed(
-                "pricing record timestamp is too far in the future".to_owned(),
-            ));
-        }
-        if self.timestamp <= previous_block_timestamp {
-            return Err(OracleError::Malformed(
-                "pricing record timestamp is too old".to_owned(),
-            ));
-        }
-        Ok(())
+        rules::validate(self, hf_version, block_timestamp, previous_block_timestamp)
     }
 }
 
