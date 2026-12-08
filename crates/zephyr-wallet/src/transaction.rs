@@ -1,6 +1,7 @@
 //! Conversion from primitive transactions into scanner candidates.
 
-use zephyr_crypto::{Hash, PublicKey, ViewTag};
+use serde::{Deserialize, Serialize};
+use zephyr_crypto::{Hash, PublicKey, SecretKey, ViewTag};
 use zephyr_primitives::types::{decode_asset, rct_type, Transaction, TxOutTarget};
 use zephyr_primitives::{Asset, Reader};
 
@@ -36,6 +37,8 @@ pub struct ScannableTransaction {
     pub outputs: Vec<ScannableOutput>,
     /// True for the block's miner transaction.
     pub coinbase: bool,
+    /// Additional height or timestamp lock carried by the transaction.
+    pub unlock_time: u64,
 }
 
 impl ScannableTransaction {
@@ -71,12 +74,13 @@ impl ScannableTransaction {
             additional_tx_public_keys,
             outputs,
             coinbase: tx.is_coinbase(),
+            unlock_time: tx.prefix.unlock_time,
         })
     }
 }
 
 /// The result of a successful scan.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OwnedOutput {
     /// Transaction hash.
     pub tx_hash: Hash,
@@ -98,6 +102,14 @@ pub struct OwnedOutput {
     pub key_image: Option<zephyr_crypto::KeyImage>,
     /// Whether the output came from the miner transaction.
     pub coinbase: bool,
+    /// Additional height or timestamp lock carried by the transaction.
+    pub unlock_time: u64,
+    /// Global RingCT output index used in input key offsets.
+    pub global_output_index: u64,
+    /// Asset-specific RingCT output index used by decoy selection.
+    pub asset_output_index: u64,
+    /// Decrypted Pedersen commitment mask.
+    pub mask: SecretKey,
 }
 
 impl OwnedOutput {
@@ -115,6 +127,12 @@ impl OwnedOutput {
         } else {
             AddressKind::Standard
         }
+    }
+
+    /// Attach daemon supplied global and asset-specific output indices.
+    pub fn set_output_indices(&mut self, global: u64, asset_specific: u64) {
+        self.global_output_index = global;
+        self.asset_output_index = asset_specific;
     }
 }
 
@@ -174,12 +192,11 @@ fn rct_v2_amounts(tx: &Transaction) -> Result<Vec<Option<[u8; 8]>>, WalletError>
     }
 
     let mut reader = Reader::new(&tx.rct_base[1..]);
-    reader.read_varint()?; // fee
+    reader.read_varint()?;
     let mut amounts = Vec::with_capacity(count);
     for _ in 0..count {
         amounts.push(Some(reader.read_array::<8>()?));
     }
-    // Skip the output commitments before accepting the base section.
     for _ in 0..count {
         reader.read_array::<32>()?;
     }

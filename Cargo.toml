@@ -6,7 +6,9 @@ members = [
     "crates/zephyr-djed",
     "crates/zephyr-crypto",
     "crates/zephyr-wallet",
+    "crates/zephyr-http",
     "crates/zephyr-node",
+    "crates/zephyr-wallet-rpc",
     "crates/zephyr-diff-oracle",
 ]
 
@@ -24,7 +26,9 @@ zephyr-oracle = { path = "crates/zephyr-oracle" }
 zephyr-djed = { path = "crates/zephyr-djed" }
 zephyr-crypto = { path = "crates/zephyr-crypto" }
 zephyr-wallet = { path = "crates/zephyr-wallet" }
+zephyr-http = { path = "crates/zephyr-http" }
 zephyr-node = { path = "crates/zephyr-node" }
+zephyr-wallet-rpc = { path = "crates/zephyr-wallet-rpc" }
 zephyr-diff-oracle = { path = "crates/zephyr-diff-oracle" }
 
 # Cuprate's battle tested Epee binary codec and Levin framing. These are path
@@ -35,6 +39,11 @@ cuprate-levin = { path = "../reference/cuprate/net/levin" }
 
 bytes = "1"
 curve25519-dalek = { version = "4.1", default-features = false, features = ["alloc", "precomputed-tables"] }
+getrandom = "0.2"
+md-5 = "0.10"
+monero-oxide = { git = "https://github.com/monero-oxide/monero-oxide.git", rev = "946ec5f", default-features = false, features = ["std"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+rand_distr = "0.4"
 redb = "=2.6.4"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -60,3 +69,23 @@ module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 must_use_candidate = "allow"
+
+# Bulletproof+ proving and verification dominate the test suite. Optimising
+# the curve and proof crates keeps `cargo test` fast without changing any
+# workspace code generation.
+[profile.dev.package.curve25519-dalek]
+opt-level = 3
+[profile.dev.package.monero-ed25519]
+opt-level = 3
+[profile.dev.package.monero-bulletproofs]
+opt-level = 3
+[profile.dev.package.monero-bulletproofs-generators]
+opt-level = 3
+[profile.dev.package.monero-clsag]
+opt-level = 3
+[profile.dev.package.monero-primitives]
+opt-level = 3
+[profile.dev.package.sha3]
+opt-level = 3
+[profile.dev.package.keccak]
+opt-level = 3

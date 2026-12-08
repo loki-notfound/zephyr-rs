@@ -10,6 +10,7 @@ use core::str::FromStr;
 
 /// A Zephyr asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "std", derive(serde::Serialize, serde::Deserialize))]
 pub enum Asset {
     /// Native coin, legacy name `ZEPH`.
     Zph,

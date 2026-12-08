@@ -21,14 +21,15 @@
 //! That is enough for the reference wallet, `curl`, and the parity tests, and
 //! it keeps the crate free of asynchronous runtime dependencies.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::net::{SocketAddr, TcpListener};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Map, Value};
 use zephyr_djed::reserve_info;
+pub use zephyr_http::HttpRequest;
+use zephyr_http::{HttpResponse, ServerConfig};
 use zephyr_oracle::PricingRecord;
 use zephyr_primitives::hardforks::schedule;
 use zephyr_primitives::{fork_height_for_version, fork_version_for_height, Network};
@@ -621,8 +622,9 @@ impl<'a> RpcContext<'a> {
             return Ok(now_unix());
         };
         let median = difficulty::median(&timestamps);
-        let projected = median + (TIMESTAMP_CHECK_WINDOW + 1) * DIFFICULTY_TARGET_V2 / 2;
-        let current = last + DIFFICULTY_TARGET_V2;
+        let projected =
+            median.saturating_add((TIMESTAMP_CHECK_WINDOW + 1) * DIFFICULTY_TARGET_V2 / 2);
+        let current = last.saturating_add(DIFFICULTY_TARGET_V2);
         Ok(current.min(projected))
     }
 
@@ -706,22 +708,23 @@ impl RpcServer {
         RpcContext::new(&self.store, self.network).with_fixed_difficulty(self.fixed_difficulty)
     }
 
-    /// Serve requests until the shutdown flag is set.
+    /// Serve requests on a bounded worker pool until the shutdown flag is
+    /// set. Each request has a total wall-clock deadline and size caps.
     pub fn run(&self) {
-        while !self.shutdown.load(Ordering::Relaxed) {
-            match self.listener.accept() {
-                Ok((stream, _)) => {
-                    let context = self.context();
-                    if let Err(error) = handle_connection(stream, &context) {
-                        eprintln!("rpc connection error: {error}");
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
+        let store = Arc::clone(&self.store);
+        let network = self.network;
+        let fixed_difficulty = self.fixed_difficulty;
+        let handler = Arc::new(move |request: &HttpRequest| {
+            let context = RpcContext::new(&store, network).with_fixed_difficulty(fixed_difficulty);
+            let (status, body) = respond(&context, request);
+            HttpResponse::json(status, body)
+        });
+        zephyr_http::serve(
+            &self.listener,
+            &self.shutdown,
+            ServerConfig::default(),
+            handler,
+        );
     }
 }
 
@@ -751,86 +754,6 @@ impl NodeStore {
             .dispatch(method, params)
             .map_err(NodeError::from)
     }
-}
-
-/// A parsed HTTP request.
-#[derive(Debug, Clone)]
-pub struct HttpRequest {
-    /// Request method, upper case.
-    pub method: String,
-    /// Request path without the query string.
-    pub path: String,
-    /// Request body.
-    pub body: Vec<u8>,
-}
-
-impl HttpRequest {
-    /// Parse an HTTP/1.1 request from a stream.
-    pub fn read(stream: &mut TcpStream) -> std::io::Result<Option<Self>> {
-        let mut buffer = Vec::with_capacity(1024);
-        let mut chunk = [0_u8; 1024];
-        let header_end = loop {
-            if let Some(position) = find_header_end(&buffer) {
-                break position;
-            }
-            if buffer.len() > 64 * 1024 {
-                return Ok(None);
-            }
-            let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                return Ok(None);
-            }
-            buffer.extend_from_slice(&chunk[..read]);
-        };
-
-        let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
-        let mut lines = head.split("\r\n");
-        let request_line = lines.next().unwrap_or_default();
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or_default().to_ascii_uppercase();
-        let target = parts.next().unwrap_or_default();
-        let path = target.split('?').next().unwrap_or_default().to_owned();
-
-        let mut content_length = 0_usize;
-        for line in lines {
-            let Some((name, value)) = line.split_once(':') else {
-                continue;
-            };
-            if name.eq_ignore_ascii_case("content-length") {
-                content_length = value.trim().parse().unwrap_or(0);
-            }
-        }
-        if content_length > 16 * 1024 * 1024 {
-            return Ok(None);
-        }
-
-        let body_start = header_end + 4;
-        let mut body = buffer[body_start..].to_vec();
-        while body.len() < content_length {
-            let read = stream.read(&mut chunk)?;
-            if read == 0 {
-                break;
-            }
-            body.extend_from_slice(&chunk[..read]);
-        }
-        body.truncate(content_length);
-
-        Ok(Some(Self { method, path, body }))
-    }
-}
-
-fn handle_connection(mut stream: TcpStream, rpc: &RpcContext<'_>) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(10)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
-    let Some(request) = HttpRequest::read(&mut stream)? else {
-        return Ok(());
-    };
-    let (status, body) = respond(rpc, &request);
-    write_response(&mut stream, status, &body)
-}
-
-fn find_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
 }
 
 fn respond(rpc: &RpcContext<'_>, request: &HttpRequest) -> (u16, Vec<u8>) {
@@ -898,26 +821,6 @@ fn error_value(id: &Value, error: &RpcError) -> Value {
             "message": error.message,
         },
     })
-}
-
-fn write_response(stream: &mut TcpStream, status: u16, body: &[u8]) -> std::io::Result<()> {
-    let reason = match status {
-        200 => "OK",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        _ => "Error",
-    };
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\n\
-         Content-Type: application/json\r\n\
-         Content-Length: {}\r\n\
-         Connection: close\r\n\
-         \r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
 }
 
 fn empty_pricing_record() -> Value {

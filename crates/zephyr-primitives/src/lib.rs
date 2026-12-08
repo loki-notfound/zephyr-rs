@@ -16,6 +16,7 @@ pub mod codec;
 pub mod hardforks;
 pub mod hash;
 pub mod network;
+pub mod rct;
 pub mod types;
 pub mod varint;
 

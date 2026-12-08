@@ -623,7 +623,9 @@ impl BlockValidator {
         record
             .validate(hf_version, header.timestamp, previous_timestamp)
             .map_err(|error| ValidationError::PricingRecord(error.to_string()))?;
-        if record.timestamp <= previous_timestamp || record.timestamp > header.timestamp + 120 {
+        if record.timestamp <= previous_timestamp
+            || record.timestamp > header.timestamp.saturating_add(120)
+        {
             return Err(ValidationError::PricingTimestamp {
                 record: record.timestamp,
                 block: header.timestamp,

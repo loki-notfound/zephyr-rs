@@ -1,0 +1,30 @@
+[package]
+name = "zephyr-wallet-rpc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Drop-in pure Rust Zephyr wallet JSON-RPC server and zephyrd client"
+
+[dependencies]
+bytes.workspace = true
+cuprate-epee-encoding.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zephyr-crypto.workspace = true
+zephyr-djed.workspace = true
+zephyr-http.workspace = true
+zephyr-oracle.workspace = true
+zephyr-primitives.workspace = true
+zephyr-wallet.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "zephyr-wallet-rpc"
+path = "src/main.rs"

@@ -48,13 +48,126 @@ impl TransactionType {
     }
 }
 
+impl TransactionType {
+    /// Source and destination assets of this conversion.
+    #[must_use]
+    pub const fn assets(self) -> (Asset, Asset) {
+        match self {
+            Self::MintStable => (Asset::Zph, Asset::Zsd),
+            Self::RedeemStable => (Asset::Zsd, Asset::Zph),
+            Self::MintReserve => (Asset::Zph, Asset::Zrs),
+            Self::RedeemReserve => (Asset::Zrs, Asset::Zph),
+            Self::MintYield => (Asset::Zsd, Asset::Zys),
+            Self::RedeemYield => (Asset::Zys, Asset::Zsd),
+        }
+    }
+
+    /// Resolve a typed asset pair, matching `get_tx_type`.
+    #[must_use]
+    pub const fn from_asset_pair(source: Asset, destination: Asset) -> Option<Self> {
+        match (source, destination) {
+            (Asset::Zph, Asset::Zsd) => Some(Self::MintStable),
+            (Asset::Zsd, Asset::Zph) => Some(Self::RedeemStable),
+            (Asset::Zph, Asset::Zrs) => Some(Self::MintReserve),
+            (Asset::Zrs, Asset::Zph) => Some(Self::RedeemReserve),
+            (Asset::Zsd, Asset::Zys) => Some(Self::MintYield),
+            (Asset::Zys, Asset::Zsd) => Some(Self::RedeemYield),
+            _ => None,
+        }
+    }
+
+    /// All six conversion directions.
+    pub const ALL: [Self; 6] = [
+        Self::MintStable,
+        Self::RedeemStable,
+        Self::MintReserve,
+        Self::RedeemReserve,
+        Self::MintYield,
+        Self::RedeemYield,
+    ];
+}
+
+/// The quantised conversion rate `rate_128` used by `genRctSimple` to scale
+/// destination commitment masks and by `verRctSemanticsSimple2` to check
+/// `amount_minted == amount_burnt * rate / COIN`.
+///
+/// Returns `None` when the pricing record lacks the required price. The
+/// destination amount for a burnt amount is always
+/// `burnt * rate / COIN`, which equals the matching `zeph_to_*` helper.
+#[must_use]
+pub fn conversion_rate(
+    tx_type: TransactionType,
+    pr: &PricingRecord,
+    hf_version: u8,
+) -> Option<u64> {
+    let coin_squared = u128::from(COIN) * u128::from(COIN);
+    let v5 = hf_version >= HF_VERSION_V5;
+    let rate = match tx_type {
+        TransactionType::MintStable => {
+            let exchange = u128::from(pr.stable.max(pr.stable_ma));
+            let rate = coin_squared.checked_div(exchange)?;
+            rate - if v5 { rate / 1000 } else { (rate * 2) / 100 }
+        }
+        TransactionType::RedeemStable => {
+            let exchange = u128::from(pr.stable.min(pr.stable_ma));
+            exchange
+                - if v5 {
+                    exchange / 1000
+                } else {
+                    (exchange * 2) / 100
+                }
+        }
+        TransactionType::MintReserve => {
+            let price = u128::from(pr.reserve.max(pr.reserve_ma));
+            let rate = coin_squared.checked_div(price)?;
+            rate - if v5 { rate / 100 } else { 0 }
+        }
+        TransactionType::RedeemReserve => {
+            let price = u128::from(pr.reserve.min(pr.reserve_ma));
+            price - if v5 { price / 100 } else { (price * 2) / 100 }
+        }
+        TransactionType::MintYield => {
+            let rate = coin_squared.checked_div(u128::from(pr.yield_price))?;
+            rate - rate / 1000
+        }
+        TransactionType::RedeemYield => {
+            let price = u128::from(pr.yield_price);
+            price - price / 1000
+        }
+    };
+    let rate = quantise(rate);
+    if rate == 0 {
+        return None;
+    }
+    u64::try_from(rate).ok()
+}
+
+/// Convert a burnt source amount into the minted destination amount for a
+/// conversion type, dispatching to the matching `cryptonote_tx_utils` helper.
+#[must_use]
+pub fn converted_amount(
+    tx_type: TransactionType,
+    amount: u64,
+    pr: &PricingRecord,
+    hf_version: u8,
+) -> u64 {
+    match tx_type {
+        TransactionType::MintStable => zeph_to_zephusd(amount, pr, hf_version),
+        TransactionType::RedeemStable => zephusd_to_zeph(amount, pr, hf_version),
+        TransactionType::MintReserve => zeph_to_zephrsv(amount, pr, hf_version),
+        TransactionType::RedeemReserve => zephrsv_to_zeph(amount, pr, hf_version),
+        TransactionType::MintYield => zephusd_to_zyield(amount, pr),
+        TransactionType::RedeemYield => zyield_to_zephusd(amount, pr),
+    }
+}
+
 /// `tx_pr_height_valid`.
 #[must_use]
 pub fn tx_pr_height_valid(current_height: u64, pr_height: u64) -> bool {
     if pr_height >= current_height {
         return false;
     }
-    !(current_height - 10 > pr_height)
+    !(current_height.saturating_sub(10) > pr_height)
 }
 
 /// Multiply `amount` by `rate` and divide by `COIN`, returning zero when the
@@ -491,5 +604,62 @@ fn reserve_ratio_satisfied_legacy(
             Ok(())
         }
         TransactionType::MintYield | TransactionType::RedeemYield => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+
+    fn record() -> PricingRecord {
+        PricingRecord {
+            spot: 2_500_000_000_000,
+            moving_average: 2_400_000_000_000,
+            stable: 400_000_000_000,
+            stable_ma: 410_000_000_000,
+            reserve: 1_300_000_000_000,
+            reserve_ma: 1_250_000_000_000,
+            reserve_ratio: 5_000_000_000_000,
+            reserve_ratio_ma: 5_000_000_000_000,
+            yield_price: 1_050_000_000_000,
+            timestamp: 1,
+            signature: [0_u8; 64],
+        }
+    }
+
+    #[test]
+    fn rate_matches_every_conversion_helper() {
+        let pr = record();
+        for tx_type in TransactionType::ALL {
+            let rate = conversion_rate(tx_type, &pr, HF_VERSION_V6).expect("rate");
+            assert_eq!(rate % PRICE_QUANTUM, 0);
+            for amount in [COIN, 7 * COIN, 123_400_000_000, 100_000_000] {
+                let minted = converted_amount(tx_type, amount, &pr, HF_VERSION_V6);
+                let expected = u128::from(amount) * u128::from(rate) / u128::from(COIN);
+                assert_eq!(u128::from(minted), expected, "{tx_type:?}");
+                // Four decimal amounts convert exactly, as verRctSemanticsSimple2 demands.
+                assert_eq!(u128::from(amount) * u128::from(rate) % u128::from(COIN), 0);
+            }
+            let (source, destination) = tx_type.assets();
+            assert_eq!(
+                TransactionType::from_asset_pair(source, destination),
+                Some(tx_type)
+            );
+        }
+    }
+
+    #[test]
+    fn missing_prices_have_no_rate() {
+        let mut pr = record();
+        pr.stable = 0;
+        pr.stable_ma = 0;
+        assert_eq!(
+            conversion_rate(TransactionType::MintStable, &pr, HF_VERSION_V6),
+            None
+        );
+        assert_eq!(
+            conversion_rate(TransactionType::RedeemStable, &pr, HF_VERSION_V6),
+            None
+        );
     }
 }

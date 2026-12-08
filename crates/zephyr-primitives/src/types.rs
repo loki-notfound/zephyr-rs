@@ -16,6 +16,7 @@ use crate::asset::Asset;
 use crate::codec::{CodecError, Reader, Writer};
 use crate::hardforks::{HF_VERSION_DJED, HF_VERSION_PR_UPDATE, HF_VERSION_V6};
 use crate::hash::{cn_fast_hash, hash_three, tree_hash, Hash, NULL_HASH};
+use crate::rct::RctSig;
 
 /// RingCT type constants, verbatim from `rct::RCTTypeNull` and friends.
 pub mod rct_type {
@@ -553,6 +554,58 @@ impl Transaction {
         w.into_bytes()
     }
 
+    /// True when the prefix marks a conversion, which carries `maskSums`.
+    #[must_use]
+    pub fn is_conversion(&self) -> bool {
+        self.prefix.amount_burnt > 0 && self.prefix.amount_minted > 0
+    }
+
+    /// Ring size used by `serialize_rctsig_prunable`: the key offset count
+    /// of the first input, or zero when there is no key input.
+    #[must_use]
+    pub fn ring_size(&self) -> usize {
+        match self.prefix.vin.first() {
+            Some(TxIn::Key { key_offsets, .. }) => key_offsets.len(),
+            _ => 0,
+        }
+    }
+
+    /// Decode the raw RingCT sections into typed structures.
+    ///
+    /// The decoded value re-encodes to exactly `rct_base || rct_prunable`.
+    pub fn rct(&self) -> Result<RctSig, CodecError> {
+        if self.prefix.version == 1 {
+            return Err(CodecError::UnknownVariantTag(0));
+        }
+        let mut bytes = Vec::with_capacity(self.rct_base.len() + self.rct_prunable.len());
+        bytes.extend_from_slice(&self.rct_base);
+        bytes.extend_from_slice(&self.rct_prunable);
+        RctSig::from_bytes(
+            &bytes,
+            self.prefix.vin.len(),
+            self.prefix.vout.len(),
+            self.ring_size(),
+            self.is_conversion(),
+        )
+    }
+
+    /// Build a version 2+ transaction from a prefix and typed RingCT data.
+    pub fn from_rct(prefix: TransactionPrefix, rct: &RctSig) -> Result<Self, CodecError> {
+        let tx = Self {
+            signatures: Vec::new(),
+            rct_base: rct.base_bytes()?,
+            rct_prunable: rct.prunable_bytes()?,
+            prefix,
+        };
+        rct.validate(
+            tx.prefix.vin.len(),
+            tx.prefix.vout.len(),
+            tx.ring_size(),
+            tx.is_conversion(),
+        )?;
+        Ok(tx)
+    }
+
     /// Deserialize a complete transaction, rejecting trailing bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut r = Reader::new(bytes);
@@ -760,6 +813,17 @@ fn rct_base_size(input: &[u8], prefix: &TransactionPrefix) -> Result<usize, Code
     let rct_type = r.read_u8()?;
     if rct_type == rct_type::NULL {
         return Ok(1);
+    }
+    if !matches!(
+        rct_type,
+        rct_type::FULL
+            | rct_type::SIMPLE
+            | rct_type::BULLETPROOF
+            | rct_type::BULLETPROOF2
+            | rct_type::CLSAG
+            | rct_type::BULLETPROOF_PLUS
+    ) {
+        return Err(CodecError::UnknownVariantTag(rct_type));
     }
 
     // The transaction fee varint is present for every non-null RingCT type.

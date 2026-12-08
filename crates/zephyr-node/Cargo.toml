@@ -26,6 +26,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true
 zephyr-djed.workspace = true
+zephyr-http.workspace = true
 zephyr-oracle.workspace = true
 zephyr-primitives.workspace = true
 

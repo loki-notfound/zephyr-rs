@@ -6,15 +6,22 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "Multi-asset Zephyr wallet scanning, balances, and reorg rollback"
+description = "Multi-asset Zephyr wallet scanning, transaction building, balances, and persistence"
 
 [features]
 default = ["std"]
-std = ["zephyr-crypto/std", "zephyr-primitives/std"]
+std = ["zephyr-crypto/std", "zephyr-djed/std", "zephyr-oracle/std", "zephyr-primitives/std"]
 
 [dependencies]
+rand_core.workspace = true
+rand_distr.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
+zeroize.workspace = true
 zephyr-crypto.workspace = true
+zephyr-djed.workspace = true
+zephyr-oracle.workspace = true
 zephyr-primitives.workspace = true
 
 [dev-dependencies]

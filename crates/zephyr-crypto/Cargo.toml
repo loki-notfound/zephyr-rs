@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
-description = "CryptoNote key derivation, subaddresses, view tags, and address codecs"
+description = "CryptoNote keys, Pedersen commitments, CLSAG, Bulletproofs+, and address codecs"
 
 [features]
 default = ["std"]
@@ -14,11 +14,17 @@ std = ["zephyr-primitives/std"]
 
 [dependencies]
 curve25519-dalek.workspace = true
+monero-oxide.workspace = true
+rand_core.workspace = true
 serde.workspace = true
 sha3.workspace = true
 thiserror.workspace = true
 zephyr-primitives.workspace = true
 zeroize.workspace = true
+
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

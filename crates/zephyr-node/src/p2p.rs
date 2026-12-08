@@ -22,6 +22,7 @@
 //! always answers unpruned object requests with the plain blob vector branch
 //! of `block_complete_entry`.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -41,6 +42,10 @@ use zephyr_primitives::{Block, Network, Transaction};
 
 use crate::difficulty::{next_difficulty, DIFFICULTY_TARGET_V2, DIFFICULTY_WINDOW_V2};
 use crate::storage::{to_hex, BlockRecord, Hash32, NodeError, NodeStore};
+use crate::validator::{
+    build_reserve_snapshot, BlockValidator, ChainLink, ValidationContext, ValidatorConfig,
+    TIMESTAMP_CHECK_WINDOW,
+};
 
 /// `COMMAND_HANDSHAKE` from `p2p_protocol_defs.h`.
 pub const COMMAND_HANDSHAKE_ID: u32 = 1001;
@@ -1239,15 +1244,20 @@ impl LevinClient {
         if entry.pruned {
             return Err(P2pError::PrunedBlock);
         }
-        let (parent_height, parent_hash, parent_cumulative) = match store.tip()? {
-            Some((height, hash)) => (
-                height,
-                hash,
-                store.cumulative_difficulty(height)?.unwrap_or_default(),
-            ),
-            None => (0, [0_u8; 32], 0),
+        let parent = match store.tip()? {
+            Some((height, hash)) => {
+                let meta = store.height_meta(height)?;
+                Some(ChainLink {
+                    height,
+                    hash,
+                    timestamp: meta.map_or(0, |meta| meta.timestamp),
+                    cumulative_difficulty: store.cumulative_difficulty(height)?.unwrap_or_default(),
+                })
+            }
+            None => None,
         };
-        let height = parent_height + 1;
+        let parent_hash = parent.map_or([0_u8; 32], |parent| parent.hash);
+        let height = parent.map_or(1, |parent| parent.height.saturating_add(1));
         let block =
             Block::from_bytes(&entry.block).map_err(|error| P2pError::Epee(error.to_string()))?;
         let id = block.id();
@@ -1278,6 +1288,8 @@ impl LevinClient {
             });
         }
         let mut transactions = Vec::with_capacity(entry.txs.len());
+        let mut transaction_map = HashMap::with_capacity(entry.txs.len());
+        let mut referenced_pricing = HashMap::new();
         for (blob, hash) in entry.txs.iter().zip(block.tx_hashes.iter()) {
             let transaction =
                 Transaction::from_bytes(blob).map_err(|error| P2pError::Epee(error.to_string()))?;
@@ -1287,11 +1299,19 @@ impl LevinClient {
                     reason: format!("transaction {} does not hash to its id", to_hex(hash)),
                 });
             }
+            if transaction.prefix.amount_burnt > 0 && transaction.prefix.amount_minted > 0 {
+                if let Some(pricing_record) =
+                    store.pricing_record(transaction.prefix.pricing_record_height)?
+                {
+                    referenced_pricing
+                        .insert(transaction.prefix.pricing_record_height, pricing_record);
+                }
+            }
+            transaction_map.insert(*hash, transaction);
             transactions.push((*hash, blob.to_vec()));
         }
 
         let difficulty = self.next_difficulty(store)?;
-        let cumulative_difficulty = parent_cumulative.saturating_add(u128::from(difficulty));
         let reward = block
             .miner_tx
             .prefix
@@ -1303,6 +1323,43 @@ impl LevinClient {
         } else {
             entry.block_weight
         };
+        let recent_timestamps = store.recent_timestamps(TIMESTAMP_CHECK_WINDOW)?;
+        let pricing_history = store.pricing_history(900)?;
+        let parent_reserve = match parent {
+            Some(parent) => store.reserve_snapshot(parent.height)?,
+            None => None,
+        };
+        let supply = parent_reserve.as_ref().map(|snapshot| snapshot.supply);
+        let mut config = ValidatorConfig::for_network(self.network);
+        config.fixed_difficulty = Some(difficulty);
+        config.require_contiguous = parent.is_some();
+        if self.fixed_difficulty.is_some() {
+            // Regtest and devnet select their hard fork schedule at runtime.
+            config.hf_override = Some(block.header.major_version);
+            config.allow_empty_pricing_record = true;
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let context = ValidationContext {
+            height,
+            parent,
+            recent_timestamps: &recent_timestamps,
+            pricing_history: &pricing_history,
+            referenced_pricing: &referenced_pricing,
+            supply: supply.as_ref(),
+            transactions: &transaction_map,
+            base_reward: Some(reward),
+            block_weight,
+            now: Some(now),
+        };
+        let validated = BlockValidator::new(config)
+            .validate_block(&block, &context)
+            .map_err(|error| P2pError::InvalidBlock {
+                height,
+                reason: error.to_string(),
+            })?;
+
         let mut record = BlockRecord::new(height, id);
         record.prev_hash = block.header.prev_id;
         record.header_blob = block.header.to_bytes();
@@ -1311,13 +1368,20 @@ impl LevinClient {
         record.major_version = block.header.major_version;
         record.minor_version = block.header.minor_version;
         record.nonce = block.header.nonce;
-        record.difficulty = difficulty;
-        record.cumulative_difficulty = cumulative_difficulty;
+        record.difficulty = validated.difficulty;
+        record.cumulative_difficulty = validated.cumulative_difficulty;
         record.reward = reward;
         record.block_weight = block_weight;
         record.pricing_record = Some(block.header.pricing_record.clone());
         record.tx_hashes = block.tx_hashes.clone();
         record.transactions = transactions;
+        record.reserve = validated.reserve_state.as_ref().map(|supply| {
+            let already_generated_coins = parent_reserve
+                .as_ref()
+                .map_or(0, |snapshot| snapshot.already_generated_coins)
+                .saturating_add(reward);
+            build_reserve_snapshot(height, supply, already_generated_coins, height)
+        });
         store.commit_block(&record)?;
         Ok(())
     }

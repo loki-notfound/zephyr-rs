@@ -10,10 +10,10 @@ mod conversion;
 mod math;
 
 pub use conversion::{
-    asset_to_zeph_fee, fee_in_asset_equivalent, fee_in_zeph_equivalent, governance_reward,
-    reserve_ratio_satisfied, reserve_reward, tx_pr_height_valid, zeph_to_asset_fee,
-    zeph_to_zephrsv, zeph_to_zephusd, zeph_yield_reward, zephrsv_to_zeph, zephusd_to_zeph,
-    zephusd_to_zyield, zyield_to_zephusd, TransactionType,
+    asset_to_zeph_fee, conversion_rate, converted_amount, fee_in_asset_equivalent,
+    fee_in_zeph_equivalent, governance_reward, reserve_ratio_satisfied, reserve_reward,
+    tx_pr_height_valid, zeph_to_asset_fee, zeph_to_zephrsv, zeph_to_zephusd, zeph_yield_reward,
+    zephrsv_to_zeph, zephusd_to_zeph, zephusd_to_zyield, zyield_to_zephusd, TransactionType,
 };
 pub use math::{
     circulating_asset_amounts, ma_reserve_ratio, moving_average_price,

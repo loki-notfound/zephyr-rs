@@ -6,12 +6,17 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod bulletproofs_plus;
+pub mod clsag;
 mod field;
+pub mod pedersen;
+pub mod ringct;
 
 use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
 use curve25519_dalek::traits::Identity;
+use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
 use thiserror::Error;
@@ -105,8 +110,11 @@ impl SecretKey {
         self.0
     }
 
-    fn to_scalar(&self) -> Scalar {
-        // Construction already validated canonicality.
+    /// Convert to a Dalek scalar. Construction already validated canonicality.
+    ///
+    /// Dalek types never cross the public API: callers outside this crate
+    /// use [`SecretKey`] and [`PublicKey`] exclusively.
+    pub(crate) fn to_scalar(&self) -> Scalar {
         Scalar::from_bytes_mod_order(self.0)
     }
 }
@@ -126,7 +134,8 @@ impl PublicKey {
         self.0
     }
 
-    fn to_point(self) -> Result<EdwardsPoint, CryptoError> {
+    /// Convert to a Dalek Edwards point.
+    pub(crate) fn to_point(self) -> Result<EdwardsPoint, CryptoError> {
         CompressedEdwardsY(self.0)
             .decompress()
             .ok_or(CryptoError::InvalidPoint)
@@ -163,8 +172,9 @@ pub fn key_derivation(
 
 /// Hash a derivation and output index into a scalar, matching
 /// `derivation_to_scalar`.
+/// Public callers use [`derivation_to_secret_key`] instead.
 #[must_use]
-pub fn derivation_to_scalar(derivation: &KeyDerivation, output_index: u64) -> Scalar {
+pub(crate) fn derivation_to_scalar(derivation: &KeyDerivation, output_index: u64) -> Scalar {
     let mut hasher = Keccak256::new();
     hasher.update(derivation.0);
     let mut writer = Writer::new();
@@ -182,6 +192,18 @@ pub fn derive_public_key(
     let base = base.to_point()?;
     let scalar = derivation_to_scalar(derivation, output_index);
     let point = (ED25519_BASEPOINT_TABLE * &scalar) + base;
+    Ok(PublicKey(point.compress().to_bytes()))
+}
+
+/// Recover the candidate spend public key `P - Hs(derivation || index)G`.
+/// A wallet can use this as a constant-time subaddress lookup key.
+pub fn spend_key_for_output(
+    derivation: &KeyDerivation,
+    output_index: u64,
+    output_key: &PublicKey,
+) -> Result<PublicKey, CryptoError> {
+    let scalar = derivation_to_scalar(derivation, output_index);
+    let point = output_key.to_point()? - (ED25519_BASEPOINT_TABLE * &scalar);
     Ok(PublicKey(point.compress().to_bytes()))
 }
 
@@ -288,6 +310,61 @@ pub fn decode_ecdh_v2(masked_amount: [u8; 8], shared_secret: &SecretKey) -> Ecdh
         mask: commitment_mask(shared_secret),
         amount: u64::from_le_bytes(amount),
     }
+}
+
+/// Compute `secret * public`, matching `rct::scalarmultKey`. Used for the
+/// subaddress transaction public key `R = r * D`.
+pub fn scalar_mult_key(public: &PublicKey, secret: &SecretKey) -> Result<PublicKey, CryptoError> {
+    let point = secret.to_scalar() * public.to_point()?;
+    Ok(PublicKey(point.compress().to_bytes()))
+}
+
+/// True when the point decodes and lies in the prime-order subgroup,
+/// matching `rct::isInMainSubgroup`.
+#[must_use]
+pub fn is_in_main_subgroup(public: &PublicKey) -> bool {
+    public.to_point().is_ok_and(|point| point.is_torsion_free())
+}
+
+/// `config::HASH_KEY_ENCRYPTED_PAYMENT_ID`.
+pub const HASH_KEY_ENCRYPTED_PAYMENT_ID: u8 = 0x8d;
+
+/// XOR an 8 byte payment id with `cn_fast_hash(derivation || 0x8d)`, matching
+/// `device_default::encrypt_payment_id`. The operation is its own inverse.
+pub fn encrypt_payment_id(
+    payment_id: [u8; 8],
+    public: &PublicKey,
+    secret: &SecretKey,
+) -> Result<[u8; 8], CryptoError> {
+    let derivation = key_derivation(public, secret)?;
+    let mut data = [0_u8; 33];
+    data[..32].copy_from_slice(&derivation.0);
+    data[32] = HASH_KEY_ENCRYPTED_PAYMENT_ID;
+    let hash = Keccak256::digest(data);
+    let mut out = payment_id;
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte ^= hash[index];
+    }
+    Ok(out)
+}
+
+/// Generate a uniformly random, canonically reduced secret scalar.
+#[must_use]
+pub fn random_secret_key() -> SecretKey {
+    let mut wide = [0_u8; 64];
+    OsRng.fill_bytes(&mut wide);
+    SecretKey(Scalar::from_bytes_mod_order_wide(&wide).to_bytes())
+}
+
+/// Encrypt a RingCT v2 amount with the shared secret used for an output.
+#[must_use]
+pub fn encode_ecdh_v2(amount: u64, shared_secret: &SecretKey) -> [u8; 8] {
+    let factor = amount_encoding_factor(shared_secret);
+    let mut encoded = amount.to_le_bytes();
+    for (index, byte) in encoded.iter_mut().enumerate() {
+        *byte ^= factor.0[index];
+    }
+    encoded
 }
 
 /// Derive the subaddress secret scalar `m`, matching

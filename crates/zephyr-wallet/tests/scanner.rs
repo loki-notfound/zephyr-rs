@@ -63,6 +63,7 @@ fn scanner_claims_primary_and_subaddress_outputs() {
         additional_tx_public_keys: Vec::new(),
         outputs: vec![primary, subaddress, foreign],
         coinbase: false,
+        unlock_time: 0,
     };
     let owned = scanner.scan_transaction(&tx, 10).unwrap();
     assert_eq!(owned.len(), 2);
@@ -86,6 +87,10 @@ fn tracker_rolls_back_reorg_above_height() {
             height,
             key_image: None,
             coinbase: false,
+            unlock_time: 0,
+            global_output_index: 0,
+            asset_output_index: 0,
+            mask: zephyr_crypto::SecretKey::default(),
         });
     }
     assert_eq!(tracker.balances().zph.total_atomic, 500);

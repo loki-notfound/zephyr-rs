@@ -6,15 +6,28 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod history;
 mod ledger;
+mod proofs;
 mod scanner;
+mod store;
 mod transaction;
+pub mod tx_builder;
 
+pub use history::{TransferDestination, TransferKind, TransferRecord};
 pub use ledger::{
-    AssetBalance, BalanceTracker, Balances, COINBASE_UNLOCK_BLOCKS, NORMAL_UNLOCK_BLOCKS,
+    AssetBalance, BalanceTracker, Balances, COINBASE_UNLOCK_BLOCKS, CRYPTONOTE_MAX_BLOCK_NUMBER,
+    LOCKED_TX_ALLOWED_DELTA_BLOCKS, LOCKED_TX_ALLOWED_DELTA_SECONDS, NORMAL_UNLOCK_BLOCKS,
 };
+pub use proofs::check_tx_key;
 pub use scanner::{Subaddress, WalletScanner};
+pub use store::WalletStore;
 pub use transaction::{OwnedOutput, ScannableOutput, ScannableTransaction};
+pub use tx_builder::{
+    construct_transaction, verify_transaction, BuildRequest, BuiltTransaction, ConversionContext,
+    DecoySelector, Destination, FeeParams, GammaPicker, InputSource, OutputSource, Ring,
+    RingMember, TransferRequest, TxBuilder, DEFAULT_RING_SIZE,
+};
 pub use zephyr_crypto::AddressKind;
 
 use thiserror::Error;
@@ -61,4 +74,19 @@ pub enum WalletError {
     /// Only RingCT v2 amount decryption is supported.
     #[error("unsupported RingCT type {0}")]
     UnsupportedRctType(u8),
+    /// A spend secret is required for this operation.
+    #[error("operation requires a spend key")]
+    ViewOnlyWallet,
+    /// A wallet file uses an unsupported format version.
+    #[error("unsupported wallet format version {0}")]
+    UnsupportedWalletVersion(u32),
+    /// Wallet file I/O failed.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+    /// Wallet state serialization failed.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Transaction construction failed.
+    #[error("transaction construction failed: {0}")]
+    TxBuilder(String),
 }

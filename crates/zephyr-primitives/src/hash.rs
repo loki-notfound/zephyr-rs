@@ -5,6 +5,9 @@
 //! `cn_fast_hash`; the padding domain byte is `0x01`, which corresponds to
 //! [`sha3::Keccak256`].
 
+#[cfg(not(feature = "std"))]
+use alloc::vec;
+
 use sha3::{Digest, Keccak256};
 
 /// A 32 byte consensus hash, mirroring `crypto::hash`.

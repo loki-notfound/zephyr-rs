@@ -72,7 +72,8 @@ pub(crate) fn validate(
             "pricing record has missing rates".to_owned(),
         ));
     }
-    if record.timestamp > block_timestamp + PRICING_RECORD_VALID_TIME_DIFF_FROM_BLOCK {
+    if record.timestamp > block_timestamp.saturating_add(PRICING_RECORD_VALID_TIME_DIFF_FROM_BLOCK)
+    {
         return Err(OracleError::Malformed(
             "pricing record timestamp is too far in the future".to_owned(),
         ));
