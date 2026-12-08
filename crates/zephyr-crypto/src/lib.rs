@@ -1,10 +1,12 @@
 //! CryptoNote cryptographic primitives used by Zephyr.
 //!
 //! All scalar and point operations follow the C++ reference in
-//! `../reference/zephyr/src/crypto/`. Hash-to-point for key images is not part
-//! of the prompt 00 scaffold; it is tracked for the dedicated RingCT prompt.
+//! `../reference/zephyr/src/crypto/`. Hash-to-point key images and RingCT v2
+//! amount decryption follow `crypto-ops.c` and `ringct/rctOps.cpp`.
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
+
+mod field;
 
 use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
@@ -15,6 +17,7 @@ use sha3::{Digest, Keccak256};
 use thiserror::Error;
 use zephyr_primitives::codec::Writer;
 use zephyr_primitives::{Network, Reader};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 /// CryptoNote base58 alphabet.
 const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -61,8 +64,8 @@ pub enum CryptoError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Hash(pub [u8; 32]);
 
-/// A 32 byte secret scalar.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+/// A 32 byte secret scalar. The bytes are zeroed when the value is dropped.
+#[derive(Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SecretKey(pub [u8; 32]);
 
 impl core::fmt::Debug for SecretKey {
@@ -98,11 +101,11 @@ impl SecretKey {
 
     /// Return the raw bytes.
     #[must_use]
-    pub const fn to_bytes(self) -> [u8; 32] {
+    pub const fn to_bytes(&self) -> [u8; 32] {
         self.0
     }
 
-    fn to_scalar(self) -> Scalar {
+    fn to_scalar(&self) -> Scalar {
         // Construction already validated canonicality.
         Scalar::from_bytes_mod_order(self.0)
     }
@@ -193,6 +196,38 @@ pub fn derive_secret_key(
     SecretKey((base.to_scalar() + scalar).to_bytes())
 }
 
+/// Add two secret scalars modulo the Ed25519 group order.
+#[must_use]
+pub fn add_secret_keys(left: &SecretKey, right: &SecretKey) -> SecretKey {
+    SecretKey((left.to_scalar() + right.to_scalar()).to_bytes())
+}
+
+/// Reduce `H(derivation || output_index)` to a secret scalar, matching
+/// `derivation_to_scalar` followed by `sc2rct`.
+#[must_use]
+pub fn derivation_to_secret_key(derivation: &KeyDerivation, output_index: u64) -> SecretKey {
+    SecretKey(derivation_to_scalar(derivation, output_index).to_bytes())
+}
+
+/// Compute `8 * ge_fromfe_frombytes_vartime(cn_fast_hash(public))`, the
+/// CryptoNote `H_p` hash-to-point function.
+pub fn hash_to_point(public: &PublicKey) -> Result<PublicKey, CryptoError> {
+    let hash = Keccak256::digest(public.0);
+    let point = field::from_fe_bytes(&hash.into()).to_bytes();
+    let point = CompressedEdwardsY(point)
+        .decompress()
+        .ok_or(CryptoError::InvalidPoint)?;
+    Ok(PublicKey(point.mul_by_cofactor().compress().to_bytes()))
+}
+
+/// Compute the key image `I = x * H_p(P)`, matching `generate_key_image`.
+pub fn generate_key_image(public: &PublicKey, secret: &SecretKey) -> Result<KeyImage, CryptoError> {
+    let hashed = hash_to_point(public)?;
+    let point = hashed.to_point()?;
+    let image = secret.to_scalar() * point;
+    Ok(KeyImage(image.compress().to_bytes()))
+}
+
 /// Compute a view tag, matching `derive_view_tag`.
 #[must_use]
 pub fn derive_view_tag(derivation: &KeyDerivation, output_index: u64) -> ViewTag {
@@ -211,6 +246,48 @@ pub fn derive_view_tag(derivation: &KeyDerivation, output_index: u64) -> ViewTag
 pub fn hash_to_scalar(data: &[u8]) -> SecretKey {
     let digest = Keccak256::digest(data);
     SecretKey(Scalar::from_bytes_mod_order(digest.into()).to_bytes())
+}
+
+/// A decoded RingCT v2 ECDH tuple.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EcdhDecoded {
+    /// Commitment mask scalar `a` in `C = aG + bH`.
+    pub mask: SecretKey,
+    /// Plaintext amount `b` in atomic units.
+    pub amount: u64,
+}
+
+/// `genAmountEncodingFactor`: `cn_fast_hash("amount" || shared_secret)`.
+#[must_use]
+pub fn amount_encoding_factor(shared_secret: &SecretKey) -> Hash {
+    let mut data = [0_u8; 38];
+    data[..6].copy_from_slice(b"amount");
+    data[6..].copy_from_slice(&shared_secret.0);
+    Hash(Keccak256::digest(data).into())
+}
+
+/// `genCommitmentMask`: `H_s("commitment_mask" || shared_secret)`.
+#[must_use]
+pub fn commitment_mask(shared_secret: &SecretKey) -> SecretKey {
+    let mut data = Vec::with_capacity(15 + 32);
+    data.extend_from_slice(b"commitment_mask");
+    data.extend_from_slice(&shared_secret.0);
+    hash_to_scalar(&data)
+}
+
+/// Decode a RingCT v2 eight byte encrypted amount, matching `ecdhDecode` for
+/// Bulletproof v2, CLSAG, and Bulletproof+ outputs.
+#[must_use]
+pub fn decode_ecdh_v2(masked_amount: [u8; 8], shared_secret: &SecretKey) -> EcdhDecoded {
+    let factor = amount_encoding_factor(shared_secret);
+    let mut amount = masked_amount;
+    for (index, byte) in amount.iter_mut().enumerate() {
+        *byte ^= factor.0[index];
+    }
+    EcdhDecoded {
+        mask: commitment_mask(shared_secret),
+        amount: u64::from_le_bytes(amount),
+    }
 }
 
 /// Derive the subaddress secret scalar `m`, matching
@@ -481,4 +558,29 @@ pub fn from_hex(value: &str) -> Result<Vec<u8>, CryptoError> {
             u8::from_str_radix(text, 16).map_err(|_| CryptoError::InvalidHex)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fromfe_matches_reference() {
+        let public = PublicKey(
+            from_hex("96f8439c70fb854d2290a0c5efd01b36da9931454d2fc5191f7bf39b260f6bf6")
+                .unwrap()
+                .try_into()
+                .unwrap(),
+        );
+        let hash = Keccak256::digest(public.0);
+        let fromfe = field::from_fe_bytes(&hash.into()).to_bytes();
+        assert_eq!(
+            to_hex(&fromfe),
+            "30a79d74d887f042ea6342458b29d00ea5d432053edae5437de192439f8ab2a0"
+        );
+        assert_eq!(
+            to_hex(&hash_to_point(&public).unwrap().0),
+            "0674dfb94311974465d667bc80682fce686d00e38e71c9c99c10c5390854b37a"
+        );
+    }
 }

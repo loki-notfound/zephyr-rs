@@ -528,6 +528,7 @@ def build_wallet_file(info, source, reference: Path, tools: Path):
         "tx_key": {"tx_secret": raw["tx_secret"], "tx_public": raw["tx_public"]},
         "primary_outputs": raw["primary_outputs"],
         "subaddress_outputs": raw["subaddress_outputs"],
+        "ecdh_outputs": raw.get("ecdh_outputs", []),
     }
 
 

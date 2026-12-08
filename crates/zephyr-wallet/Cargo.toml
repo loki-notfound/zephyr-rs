@@ -17,5 +17,9 @@ thiserror.workspace = true
 zephyr-crypto.workspace = true
 zephyr-primitives.workspace = true
 
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
 [lints]
 workspace = true

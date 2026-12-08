@@ -156,6 +156,38 @@ std::string output_json(uint64_t index, const unsigned char* derivation,
   return std::string(buffer);
 }
 
+std::string ecdh_json(const char* asset, uint64_t index, const unsigned char* derivation,
+                      const unsigned char* base, uint64_t amount) {
+  unsigned char shared[32];
+  unsigned char ignored[32];
+  derive_output(derivation, index, base, ignored, shared);
+
+  unsigned char factor_input[38];
+  memcpy(factor_input, "amount", 6);
+  memcpy(factor_input + 6, shared, 32);
+  unsigned char factor[32];
+  hash_keccak(factor_input, sizeof(factor_input), factor);
+
+  unsigned char masked[8];
+  for (size_t i = 0; i < 8; ++i) {
+    masked[i] = static_cast<unsigned char>((amount >> (8 * i)) & 0xff) ^ factor[i];
+  }
+
+  unsigned char mask_input[47];
+  memcpy(mask_input, "commitment_mask", 15);
+  memcpy(mask_input + 15, shared, 32);
+  unsigned char mask[32];
+  hash_to_scalar(mask_input, sizeof(mask_input), mask);
+
+  char buffer[512];
+  snprintf(buffer, sizeof(buffer),
+           "{\"asset\":\"%s\",\"index\":%llu,\"masked_amount\":\"%s\","
+           "\"amount\":%llu,\"mask\":\"%s\"}",
+           asset, static_cast<unsigned long long>(index), hex(masked, 8).c_str(),
+           static_cast<unsigned long long>(amount), hex32(mask).c_str());
+  return std::string(buffer);
+}
+
 }  // namespace
 
 int main() {
@@ -223,6 +255,14 @@ int main() {
   json += output_json(0, sub_derivation, d, sub_secret, true);
   json += ",";
   json += output_json(1, sub_derivation, d, sub_secret, true);
+  json += "],\"ecdh_outputs\":[";
+  json += ecdh_json("ZPH", 0, derivation, spend_public, 1000000000000ULL);
+  json += ",";
+  json += ecdh_json("ZSD", 1, derivation, spend_public, 2000000000000ULL);
+  json += ",";
+  json += ecdh_json("ZRS", 2, derivation, spend_public, 3000000000000ULL);
+  json += ",";
+  json += ecdh_json("ZYS", 3, derivation, spend_public, 4000000000000ULL);
   json += "]}";
   printf("%s\n", json.c_str());
   return 0;

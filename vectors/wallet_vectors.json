@@ -1,4 +1,34 @@
 {
+  "ecdh_outputs": [
+    {
+      "amount": 1000000000000,
+      "asset": "ZPH",
+      "index": 0,
+      "mask": "6b3c9aaaabc6f39493b496751945c1a9e3da542e42e3fd81228d1936b2ec9303",
+      "masked_amount": "4445f5c8730b394a"
+    },
+    {
+      "amount": 2000000000000,
+      "asset": "ZSD",
+      "index": 1,
+      "mask": "5496aa51b01a327102f5a4917bd7098b07f2ec265e3d03d5edd83f8ed3380600",
+      "masked_amount": "5b6f6d20c2bce82a"
+    },
+    {
+      "amount": 3000000000000,
+      "asset": "ZRS",
+      "index": 2,
+      "mask": "5ed175559cb8a7c8b6fa557ac52925d16b4a1e6d4092fed18d24e53d5be48f0b",
+      "masked_amount": "830e3c9a39dde52d"
+    },
+    {
+      "amount": 4000000000000,
+      "asset": "ZYS",
+      "index": 3,
+      "mask": "4b9059a90e9c6b36813b844a9f6e5e92cb9f45b0f690f957a993116eee87860f",
+      "masked_amount": "fe536424c77f3b95"
+    }
+  ],
   "integrated_addresses": [
     {
       "address": "ZEPHiizqSJ5EKcQhK9YY3ADxXwZoXwcQiBT468yGtTFtBQ1Udzjz6dn2c7mvRak6uu1pjAWDN3h3oTgtDgYfbkzoiZPWyB5TbPo1WFrTzgnfinF3c",

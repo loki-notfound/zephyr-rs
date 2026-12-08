@@ -28,6 +28,7 @@ fn sample_output(
         key,
         view_tag,
         amount: 1_000,
+        rct_amount: None,
     }
 }
 
@@ -39,7 +40,12 @@ fn scanner_claims_primary_and_subaddress_outputs() {
     let tx_secret = secret(3);
     let tx_public = public_key_from_secret(&tx_secret);
 
-    let scanner = WalletScanner::new(Network::Mainnet, spend_public, view_secret, &[(0, 1)]);
+    let scanner = WalletScanner::new(
+        Network::Mainnet,
+        spend_public,
+        view_secret.clone(),
+        &[(0, 1)],
+    );
     let subaddress_spend = scanner.subaddresses()[0].spend;
 
     let primary = sample_output(&tx_public, &view_secret, &spend_public, 0);
@@ -54,7 +60,9 @@ fn scanner_claims_primary_and_subaddress_outputs() {
     let tx = ScannableTransaction {
         hash: Hash([7; 32]),
         tx_public_key: tx_public,
+        additional_tx_public_keys: Vec::new(),
         outputs: vec![primary, subaddress, foreign],
+        coinbase: false,
     };
     let owned = scanner.scan_transaction(&tx, 10).unwrap();
     assert_eq!(owned.len(), 2);
@@ -77,11 +85,12 @@ fn tracker_rolls_back_reorg_above_height() {
             subaddress: None,
             height,
             key_image: None,
+            coinbase: false,
         });
     }
-    assert_eq!(tracker.balances(None).zph, 500);
+    assert_eq!(tracker.balances().zph.total_atomic, 500);
     assert_eq!(tracker.rollback_above(3).unwrap(), 2);
     assert_eq!(tracker.tip_height(), 3);
-    assert_eq!(tracker.balances(None).zph, 300);
+    assert_eq!(tracker.balances().zph.total_atomic, 300);
     assert!(tracker.rollback_above(10).is_err());
 }
