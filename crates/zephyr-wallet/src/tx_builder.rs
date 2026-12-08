@@ -78,6 +78,9 @@ pub const CONVERSION_AMOUNT_QUANTUM: u64 = 100_000_000;
 pub const UPPER_TRANSACTION_WEIGHT_LIMIT: u64 = 300_000 / 2 - 600;
 /// `TX_WEIGHT_TARGET(upper_transaction_weight_limit)`.
 pub const TX_WEIGHT_TARGET: u64 = UPPER_TRANSACTION_WEIGHT_LIMIT * 2 / 3;
+/// Build attempts allowed for the fee to cover the real weight. The fee only
+/// grows between attempts and converges within one or two in practice.
+const MAX_FEE_ATTEMPTS: u32 = 8;
 
 const TX_EXTRA_TAG_PUBKEY: u8 = 0x01;
 const TX_EXTRA_NONCE: u8 = 0x02;
@@ -155,8 +158,16 @@ impl GammaPicker {
         if num_rct_outputs == 0 {
             return Err(builder_error("no rct outputs"));
         }
-        let average_output_time =
-            DIFFICULTY_TARGET_V2 as f64 * blocks_to_consider as f64 / outputs_to_consider as f64;
+        // With no outputs in the last year (a quiet asset), the C++ quotient
+        // is `+inf`, every age maps to index zero, and all decoys come from
+        // the single newest block: a ring that singles out old real spends.
+        // Average over the whole distribution instead; it is finite because
+        // `last >= num_rct_outputs > 0`.
+        let average_output_time = if outputs_to_consider == 0 {
+            DIFFICULTY_TARGET_V2 as f64 * rct_offsets.len() as f64 / last as f64
+        } else {
+            DIFFICULTY_TARGET_V2 as f64 * blocks_to_consider as f64 / outputs_to_consider as f64
+        };
         let gamma = Gamma::new(shape, scale)
             .map_err(|error| builder_error(format!("gamma distribution: {error}")))?;
         Ok(Self {
@@ -194,7 +205,11 @@ impl GammaPicker {
         }
         let output_index = self.num_rct_outputs - 1 - output_index;
         let window = &self.rct_offsets[..self.end];
-        let index = window.partition_point(|offset| *offset < output_index);
+        // `std::lower_bound(begin, end, output_index)`, exactly as in
+        // `wallet2.cpp` (`gamma_picker::pick`). Using `upper_bound` here would
+        // shift every pick by one block relative to C++ wallets and make
+        // Rust-built rings distinguishable.
+        let index = lower_bound(window, output_index);
         if index == self.end {
             return None;
         }
@@ -211,6 +226,12 @@ impl GammaPicker {
     }
 }
 
+/// `std::lower_bound`: the first position whose value is not less than
+/// `target`.
+fn lower_bound(sorted: &[u64], target: u64) -> usize {
+    sorted.partition_point(|value| *value < target)
+}
+
 /// The `ZEPH-SB-009` guard from `gamma_picker::pick`: convert an output age
 /// to an index only when `age / average_output_time` is a finite value in
 /// `[0, 2^64)`, otherwise report a bad pick.
@@ -219,7 +240,7 @@ impl GammaPicker {
 /// zero, which would silently select the newest output instead of being
 /// rejected like the patched C++ code does.
 fn output_index_from_age(age: f64, average_output_time: f64) -> Option<u64> {
-    if average_output_time.is_nan() || average_output_time <= 0.0 {
+    if !average_output_time.is_finite() || average_output_time <= 0.0 {
         return None;
     }
     let index = age / average_output_time;
@@ -370,6 +391,23 @@ impl DecoySelector {
         let members = source.ring_members(real.asset, &request)?;
         if members.len() != request.len() {
             return Err(builder_error("daemon returned a short output list"));
+        }
+        // Asset-specific indices and global ids are both assigned in chain
+        // order, so the daemon's global ids must rise exactly as the sorted
+        // request does. A daemon that answers decoy slots with outputs of
+        // its own choosing (to fill the ring with outputs it can trace)
+        // breaks that order and is refused.
+        for (pair, ids) in request.windows(2).zip(members.windows(2)) {
+            let consistent = match pair[0].cmp(&pair[1]) {
+                std::cmp::Ordering::Less => ids[0].global_index < ids[1].global_index,
+                std::cmp::Ordering::Equal => ids[0].global_index == ids[1].global_index,
+                std::cmp::Ordering::Greater => false,
+            };
+            if !consistent {
+                return Err(builder_error(
+                    "daemon returned output ids out of order for the requested indices",
+                ));
+            }
         }
 
         let real_commitment = CommitmentOpening::new(real.mask.clone(), real.amount).commitment();
@@ -1308,24 +1346,19 @@ impl<'a> TxBuilder<'a> {
             .collect()
     }
 
-    fn change_address(&self, account: u32) -> Address {
+    fn change_address(&self, account: u32) -> Result<Address, WalletError> {
         let primary = self.scanner.primary_address();
         if account == 0 {
-            return primary;
+            return Ok(primary);
         }
-        let (spend, view) = zephyr_crypto::subaddress_public_keys(
-            &self.scanner.spend_public(),
-            self.scanner.view_secret(),
-            account,
-            0,
-        );
-        Address {
+        let (spend, view) = self.scanner.subaddress_keys(account, 0)?;
+        Ok(Address {
             network: primary.network,
             kind: AddressKind::Subaddress,
             spend,
             view,
             payment_id: None,
-        }
+        })
     }
 
     fn estimate_fee(
@@ -1341,8 +1374,17 @@ impl<'a> TxBuilder<'a> {
     }
 
     /// Conversions pay the fee in the source asset equivalent
-    /// (`get_fee_in_asset_equivalent`). Same-asset transfers pay the ZPH
-    /// denominated amount in the transferred asset, exactly like wallet2.
+    /// (`get_fee_in_asset_equivalent`). Same-asset transfers, including
+    /// `ZSD`, `ZRS`, and `ZYS` transfers and every `sweep_all`, pay the ZPH
+    /// denominated number in the transferred asset, exactly like wallet2
+    /// (`source_asset != dest_asset` guards every conversion call in
+    /// `create_transactions_2` and `create_transactions_from`).
+    ///
+    /// That is also what the C++ daemon checks: for a transfer `tvc.pr` stays
+    /// empty, so `has_missing_rates` holds and `get_fee_in_zeph_equivalent`
+    /// returns the fee unchanged before `Blockchain::check_fee` compares it
+    /// with the ZPH-denominated minimum. Converting a same-asset fee would be
+    /// rejected as "fee too low" whenever the asset is worth more than ZPH.
     fn convert_fee(request: &TransferRequest, fee: u64) -> Result<u64, WalletError> {
         if request.source_asset == request.destination_asset {
             return Ok(fee);
@@ -1388,14 +1430,18 @@ impl<'a> TxBuilder<'a> {
     /// Select inputs covering `needed` plus the fee for `n_outputs`. One
     /// input is preferred, as in `pick_preferred_rct_inputs`; otherwise the
     /// largest outputs are taken first.
+    ///
+    /// `min_fee` is a floor from an earlier attempt whose real weight needed
+    /// more than the estimate; selection then covers that fee too.
     fn select_inputs(
         request: &TransferRequest,
         candidates: &[OwnedOutput],
         needed: u64,
         n_outputs: usize,
         extra: usize,
+        min_fee: u64,
     ) -> Result<(Vec<OwnedOutput>, u64), WalletError> {
-        let fee_one = Self::estimate_fee(request, 1, n_outputs, extra)?;
+        let fee_one = Self::estimate_fee(request, 1, n_outputs, extra)?.max(min_fee);
         if let Some(single) = candidates
             .iter()
             .filter(|output| output.amount >= needed.saturating_add(fee_one))
@@ -1415,7 +1461,7 @@ impl<'a> TxBuilder<'a> {
             {
                 return Err(builder_error("transaction would be too big"));
             }
-            let fee = Self::estimate_fee(request, selected.len(), n_outputs, extra)?;
+            let fee = Self::estimate_fee(request, selected.len(), n_outputs, extra)?.max(min_fee);
             if found >= needed.saturating_add(fee) {
                 return Ok((selected, fee));
             }
@@ -1432,20 +1478,20 @@ impl<'a> TxBuilder<'a> {
         inputs: Vec<InputSource>,
         fee: u64,
         conversion: Option<ConversionContext>,
-    ) -> BuildRequest {
-        BuildRequest {
+    ) -> Result<BuildRequest, WalletError> {
+        Ok(BuildRequest {
             network: self.scanner.primary_address().network,
             hf_version: request.hf_version,
             source_asset: request.source_asset,
             destination_asset: request.destination_asset,
             destinations,
-            change_address: self.change_address(request.account),
+            change_address: self.change_address(request.account)?,
             sender_view_secret: self.scanner.view_secret().clone(),
             inputs,
             fee,
             unlock_time: request.unlock_time,
             conversion,
-        }
+        })
     }
 
     /// Build one transaction for all destinations (`transfer`).
@@ -1516,21 +1562,42 @@ impl<'a> TxBuilder<'a> {
                 0
             };
             let candidates = self.candidates(request, &used);
-            let (selected, mut fee) =
-                Self::select_inputs(request, &candidates, needed, n_outputs, extra)?;
-            let mut inputs = Vec::with_capacity(selected.len());
-            for output in &selected {
-                inputs.push(self.input_source(
-                    output,
-                    source,
-                    &picker,
-                    request.ring_size,
-                    &mut rng,
-                )?);
-            }
-            // Build, then raise the fee if the real weight demands it.
+            // Build, then raise the fee if the real weight demands it, as the
+            // `while (needed_fee > test_ptx.fee)` loop does. When the larger
+            // fee no longer fits the chosen inputs, inputs are selected again
+            // with that fee as a floor instead of failing with "not enough
+            // money" while other outputs could pay. A transaction is never
+            // returned paying less than its real weight requires.
+            let mut min_fee = 0;
+            let mut selection: Option<(Vec<KeyImage>, Vec<InputSource>)> = None;
             let mut attempt = 0;
             let tx = loop {
+                attempt += 1;
+                if attempt > MAX_FEE_ATTEMPTS {
+                    return Err(builder_error("transaction fee did not converge"));
+                }
+                let (selected, fee) =
+                    Self::select_inputs(request, &candidates, needed, n_outputs, extra, min_fee)?;
+                let images: Vec<KeyImage> = selected
+                    .iter()
+                    .filter_map(|output| output.key_image)
+                    .collect();
+                let inputs = match selection.take() {
+                    Some((previous, inputs)) if previous == images => inputs,
+                    _ => {
+                        let mut inputs = Vec::with_capacity(selected.len());
+                        for output in &selected {
+                            inputs.push(self.input_source(
+                                output,
+                                source,
+                                &picker,
+                                request.ring_size,
+                                &mut rng,
+                            )?);
+                        }
+                        inputs
+                    }
+                };
                 let tx = construct_transaction(
                     self.build_request(
                         request,
@@ -1538,7 +1605,7 @@ impl<'a> TxBuilder<'a> {
                         inputs.clone(),
                         fee,
                         request.conversion.clone(),
-                    ),
+                    )?,
                     &mut rng,
                 )?;
                 let needed_fee = Self::convert_fee(
@@ -1549,11 +1616,11 @@ impl<'a> TxBuilder<'a> {
                         request.fee.quantization_mask,
                     ),
                 )?;
-                attempt += 1;
-                if needed_fee <= fee || attempt >= 3 {
+                if needed_fee <= fee {
                     break tx;
                 }
-                fee = needed_fee;
+                min_fee = needed_fee;
+                selection = Some((images, inputs));
             };
             used.extend(tx.spent_key_images.iter().copied());
             built.push(tx);
@@ -1618,20 +1685,36 @@ impl<'a> TxBuilder<'a> {
             }
             let mut attempt = 0;
             let tx = loop {
+                attempt += 1;
+                if attempt > MAX_FEE_ATTEMPTS {
+                    return Err(builder_error("transaction fee did not converge"));
+                }
                 let available = total
                     .checked_sub(fee)
                     .filter(|amount| *amount >= outputs as u64)
                     .ok_or_else(|| builder_error("sweep amount does not cover the fee"))?;
                 let share = available / outputs as u64;
+                // The payment id of an integrated address goes into extra
+                // once, as wallet2 does by sending to the plain account
+                // address; only the first output carries it here, so a
+                // multi-output sweep is not refused as "a single payment id
+                // is allowed per transaction".
                 let mut destinations: Vec<Destination> = (0..outputs)
-                    .map(|_| Destination {
-                        address,
+                    .map(|index| Destination {
+                        address: if index == 0 {
+                            address
+                        } else {
+                            Address {
+                                payment_id: None,
+                                ..address
+                            }
+                        },
                         amount: share,
                     })
                     .collect();
                 destinations[0].amount += available - share * outputs as u64;
                 let tx = construct_transaction(
-                    self.build_request(request, destinations, inputs.clone(), fee, None),
+                    self.build_request(request, destinations, inputs.clone(), fee, None)?,
                     &mut rng,
                 )?;
                 let needed_fee = calculate_fee_from_weight(
@@ -1639,8 +1722,7 @@ impl<'a> TxBuilder<'a> {
                     tx.weight,
                     request.fee.quantization_mask,
                 );
-                attempt += 1;
-                if needed_fee <= fee || attempt >= 3 {
+                if needed_fee <= fee {
                     break tx;
                 }
                 fee = needed_fee;
@@ -1698,7 +1780,9 @@ mod tests {
             output_index_from_age(18_446_744_073_709_551_616.0, 1.0),
             None
         );
-        assert_eq!(output_index_from_age(0.0, f64::INFINITY), Some(0));
+        // An infinite average (no outputs in the window) is a bad pick, not
+        // a collapse of every decoy onto the newest block.
+        assert_eq!(output_index_from_age(0.0, f64::INFINITY), None);
         assert_eq!(output_index_from_age(240.0, 120.0), Some(2));
     }
 
@@ -1735,6 +1819,42 @@ mod tests {
         assert!(picked > 1_000);
         assert!(GammaPicker::new(vec![1; 5]).is_err());
         assert!(GammaPicker::new(vec![0; 20]).is_err());
+    }
+
+    /// `ZEPH-RS-16`, checked against `wallet2.cpp`: `gamma_picker::pick`
+    /// uses `std::lower_bound`, so an index equal to a block's cumulative
+    /// count maps to that block. The audit's proposed `upper_bound` would
+    /// diverge from every C++ wallet and fingerprint Rust-built rings, so
+    /// the C++ behavior is pinned here.
+    #[test]
+    fn zeph_rs_16_gamma_picker_block_search_is_std_lower_bound() {
+        let offsets = [1_u64, 2, 3, 3, 7];
+        for (target, expected) in [(0, 0), (1, 0), (2, 1), (3, 2), (4, 4), (7, 4), (8, 5)] {
+            assert_eq!(lower_bound(&offsets, target), expected, "target {target}");
+        }
+        assert_eq!(lower_bound(&[], 5), 0);
+    }
+
+    /// `ZEPH-RS-16`: an asset with no new outputs during the last year made
+    /// the C++ average output time `+inf`, collapsing every decoy onto the
+    /// newest block. The picker now averages over the whole distribution,
+    /// stays finite, and still produces picks.
+    #[test]
+    fn zeph_rs_16_quiet_asset_keeps_a_finite_average_output_time() {
+        let blocks_in_a_year = (86_400 * 365 / DIFFICULTY_TARGET_V2) as usize;
+        let mut offsets = vec![600_u64; blocks_in_a_year + 50];
+        for (block, offset) in offsets.iter_mut().take(40).enumerate() {
+            *offset = 15 * (block as u64 + 1);
+        }
+        let picker = GammaPicker::new(offsets.clone()).unwrap();
+        assert!(picker.average_output_time.is_finite());
+        assert!(picker.average_output_time > 0.0);
+        let expected = DIFFICULTY_TARGET_V2 as f64 * offsets.len() as f64 / 600.0;
+        assert!((picker.average_output_time - expected).abs() < 1e-6);
+        let mut rng = OsRng;
+        let picks: HashSet<u64> = (0..2_000).filter_map(|_| picker.pick(&mut rng)).collect();
+        assert!(picks.len() > 1, "picks spread over more than one output");
+        assert!(picks.iter().all(|index| *index < picker.num_rct_outputs()));
     }
 
     #[test]

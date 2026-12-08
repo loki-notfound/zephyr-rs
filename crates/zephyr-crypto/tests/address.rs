@@ -64,11 +64,11 @@ fn subaddress_secret_is_deterministic() {
             .try_into()
             .unwrap(),
     );
-    let (d1, c1) = subaddress_public_keys(&spend, &view, 0, 1);
-    let (d2, c2) = subaddress_public_keys(&spend, &view, 0, 1);
+    let (d1, c1) = subaddress_public_keys(&spend, &view, 0, 1).unwrap();
+    let (d2, c2) = subaddress_public_keys(&spend, &view, 0, 1).unwrap();
     assert_eq!(d1, d2);
     assert_eq!(c1, c2);
-    let (d3, _) = subaddress_public_keys(&spend, &view, 0, 2);
+    let (d3, _) = subaddress_public_keys(&spend, &view, 0, 2).unwrap();
     assert_ne!(d1, d3);
     assert_eq!(to_hex(&d1.0).len(), 64);
 }

@@ -3,11 +3,12 @@
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use zephyr_crypto::pedersen::CommitmentOpening;
 use zephyr_crypto::{
-    add_secret_keys, decode_ecdh_v2, derivation_to_secret_key, derive_public_key,
-    derive_secret_key, derive_view_tag, from_hex, generate_key_image, key_derivation,
-    public_key_from_secret, subaddress_public_keys, subaddress_secret_key, to_hex, Address,
-    AddressKind, KeyDerivation, PublicKey, SecretKey, ViewTag,
+    add_secret_keys, commitment_mask, decode_ecdh_v2, derivation_to_secret_key, derive_public_key,
+    derive_secret_key, derive_view_tag, encode_ecdh_v2, from_hex, generate_key_image,
+    key_derivation, public_key_from_secret, subaddress_public_keys, subaddress_secret_key, to_hex,
+    Address, AddressKind, KeyDerivation, PublicKey, SecretKey, ViewTag,
 };
 use zephyr_primitives::types::{
     rct_type, Block, BlockHeader, Transaction, TransactionPrefix, TxIn, TxOut, TxOutTarget,
@@ -116,7 +117,8 @@ fn wallet_vectors_match_reference_crypto() {
 
     for expected in &vectors.subaddresses {
         let (spend, view) =
-            subaddress_public_keys(&spend_public, &view_secret, expected.major, expected.minor);
+            subaddress_public_keys(&spend_public, &view_secret, expected.major, expected.minor)
+                .unwrap();
         assert_eq!(to_hex(&spend.0), expected.spend_public);
         assert_eq!(to_hex(&view.0), expected.view_public);
         let address = Address {
@@ -156,7 +158,7 @@ fn wallet_vectors_match_reference_crypto() {
     }
     let subaddress_secret =
         add_secret_keys(&spend_secret, &subaddress_secret_key(&view_secret, 0, 1));
-    let (subaddress_spend, _) = subaddress_public_keys(&spend_public, &view_secret, 0, 1);
+    let (subaddress_spend, _) = subaddress_public_keys(&spend_public, &view_secret, 0, 1).unwrap();
     for expected in &vectors.subaddress_outputs {
         check_output(&derivation, &subaddress_secret, subaddress_spend, expected);
     }
@@ -210,12 +212,17 @@ fn scanner_decrypts_every_asset_in_view_only_mode() {
         let key = derive_public_key(&derivation, expected.index, &spend_public).unwrap();
         let view_tag = derive_view_tag(&derivation, expected.index);
         outputs.push(output(asset(&expected.asset), key, view_tag, 0));
-        masked.push(
+        // outPk = mask * G + amount * H with the C++ golden mask.
+        let commitment = CommitmentOpening::new(secret(&expected.mask), expected.amount)
+            .commitment()
+            .0;
+        masked.push((
             from_hex(&expected.masked_amount)
                 .unwrap()
                 .try_into()
                 .unwrap(),
-        );
+            commitment,
+        ));
     }
     let tx = transaction(tx_public, Vec::new(), outputs, Some(masked));
 
@@ -251,9 +258,10 @@ fn additional_transaction_keys_are_scanned() {
     let key = derive_public_key(&derivation, 0, &spend_public).unwrap();
     let view_tag = derive_view_tag(&derivation, 0);
 
+    // A plaintext amount is only trusted on a miner transaction.
     let mut tx = transaction(
         tx_public,
-        Vec::new(),
+        vec![TxIn::Gen { height: 1 }],
         vec![output(Asset::Zph, key, view_tag, 42)],
         None,
     );
@@ -279,41 +287,32 @@ fn reorg_rollback_restores_spent_outputs_and_balances() {
     let view_secret = secret(&vectors.view_secret);
     let scanner =
         WalletScanner::new_with_spend_key(Network::Mainnet, spend_secret, view_secret.clone(), &[]);
+    let spend_public = scanner_spend_public(&scanner);
     let tx_secret_1 = secret(&vectors.tx_key.tx_secret);
     let tx_public_1 = public_key_from_secret(&tx_secret_1);
     let mut tx_secret_2 = bytes32(&vectors.tx_key.tx_secret);
     tx_secret_2[0] ^= 1;
     let tx_public_2 = public_key_from_secret(&SecretKey(tx_secret_2));
+    let mut tx_secret_3 = bytes32(&vectors.tx_key.tx_secret);
+    tx_secret_3[0] ^= 2;
+    let tx_public_3 = public_key_from_secret(&SecretKey(tx_secret_3));
     let derivation_1 = key_derivation(&tx_public_1, &view_secret).unwrap();
     let derivation_2 = key_derivation(&tx_public_2, &view_secret).unwrap();
+    let derivation_3 = key_derivation(&tx_public_3, &view_secret).unwrap();
 
-    // Block 1 creates one coinbase ZPH output and three normal outputs.
+    // Block 1 creates one coinbase ZPH output and three RingCT outputs. Every
+    // output has its own one-time key.
     let coinbase = output(
         Asset::Zph,
-        derive_public_key(&derivation_1, 0, &scanner_spend_public(&scanner)).unwrap(),
-        derive_view_tag(&derivation_1, 0),
+        derive_public_key(&derivation_3, 0, &spend_public).unwrap(),
+        derive_view_tag(&derivation_3, 0),
         100,
     );
-    let normal_zsd = output(
-        Asset::Zsd,
-        derive_public_key(&derivation_1, 0, &scanner_spend_public(&scanner)).unwrap(),
-        derive_view_tag(&derivation_1, 0),
-        50,
-    );
-    let normal_zrs = output(
-        Asset::Zrs,
-        derive_public_key(&derivation_1, 1, &scanner_spend_public(&scanner)).unwrap(),
-        derive_view_tag(&derivation_1, 1),
-        25,
-    );
-    let normal_zys = output(
-        Asset::Zys,
-        derive_public_key(&derivation_1, 2, &scanner_spend_public(&scanner)).unwrap(),
-        derive_view_tag(&derivation_1, 2),
-        10,
-    );
+    let (normal_zsd, zsd_amount) = rct_output(Asset::Zsd, &derivation_1, 0, &spend_public, 50);
+    let (normal_zrs, zrs_amount) = rct_output(Asset::Zrs, &derivation_1, 1, &spend_public, 25);
+    let (normal_zys, zys_amount) = rct_output(Asset::Zys, &derivation_1, 2, &spend_public, 10);
     let miner = transaction(
-        tx_public_1,
+        tx_public_3,
         vec![TxIn::Gen { height: 1 }],
         vec![coinbase],
         None,
@@ -322,7 +321,7 @@ fn reorg_rollback_restores_spent_outputs_and_balances() {
         tx_public_1,
         Vec::new(),
         vec![normal_zsd, normal_zrs, normal_zys],
-        None,
+        Some(vec![zsd_amount, zrs_amount, zys_amount]),
     );
     let block_1 = block(1, miner);
     let mut tracker = BalanceTracker::new();
@@ -347,12 +346,8 @@ fn reorg_rollback_restores_spent_outputs_and_balances() {
         .unwrap()
         .key_image
         .unwrap();
-    let replacement = output(
-        Asset::Zsd,
-        derive_public_key(&derivation_2, 0, &scanner_spend_public(&scanner)).unwrap(),
-        derive_view_tag(&derivation_2, 0),
-        75,
-    );
+    let (replacement, replacement_amount) =
+        rct_output(Asset::Zsd, &derivation_2, 0, &spend_public, 75);
     let spend_tx = transaction(
         tx_public_2,
         vec![TxIn::Key {
@@ -362,11 +357,18 @@ fn reorg_rollback_restores_spent_outputs_and_balances() {
             k_image: zsd_image.0,
         }],
         vec![replacement],
-        None,
+        Some(vec![replacement_amount]),
     );
+    let mut miner_secret_2 = bytes32(&vectors.tx_key.tx_secret);
+    miner_secret_2[0] ^= 3;
     let block_2 = block(
         2,
-        transaction(tx_public_2, vec![TxIn::Gen { height: 2 }], vec![], None),
+        transaction(
+            public_key_from_secret(&SecretKey(miner_secret_2)),
+            vec![TxIn::Gen { height: 2 }],
+            vec![],
+            None,
+        ),
     );
     tracker
         .scan_block(&scanner, 2, &block_2, std::slice::from_ref(&spend_tx))
@@ -386,6 +388,28 @@ fn reorg_rollback_restores_spent_outputs_and_balances() {
     assert_eq!(tracker.balances().zsd.total_atomic, 75);
     assert_eq!(tracker.spent_key_images().count(), 1);
     assert!(tracker.pop_blocks(3).is_err());
+}
+
+/// A RingCT output paying `amount` of `asset` to `spend_public`, with its
+/// encrypted amount and genuine `outPk` commitment.
+fn rct_output(
+    asset: Asset,
+    derivation: &KeyDerivation,
+    index: u64,
+    spend_public: &PublicKey,
+    amount: u64,
+) -> (TxOut, ([u8; 8], [u8; 32])) {
+    let shared = derivation_to_secret_key(derivation, index);
+    let commitment = CommitmentOpening::new(commitment_mask(&shared), amount).commitment();
+    (
+        output(
+            asset,
+            derive_public_key(derivation, index, spend_public).unwrap(),
+            derive_view_tag(derivation, index),
+            0,
+        ),
+        (encode_ecdh_v2(amount, &shared), commitment.0),
+    )
 }
 
 fn scanner_spend_public(scanner: &WalletScanner) -> PublicKey {
@@ -411,18 +435,18 @@ fn transaction(
     tx_public: PublicKey,
     vin: Vec<TxIn>,
     vout: Vec<TxOut>,
-    encrypted: Option<Vec<[u8; 8]>>,
+    encrypted: Option<Vec<([u8; 8], [u8; 32])>>,
 ) -> Transaction {
     let mut extra = vec![0x01];
     extra.extend_from_slice(&tx_public.0);
     let rct_base = match encrypted {
         Some(amounts) => {
             let mut base = vec![rct_type::BULLETPROOF_PLUS, 0];
-            for amount in &amounts {
+            for (amount, _) in &amounts {
                 base.extend_from_slice(amount);
             }
-            for _ in &amounts {
-                base.extend_from_slice(&[0_u8; 32]);
+            for (_, out_pk) in &amounts {
+                base.extend_from_slice(out_pk);
             }
             base
         }

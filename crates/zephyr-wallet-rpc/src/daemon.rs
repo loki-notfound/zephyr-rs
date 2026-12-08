@@ -447,11 +447,25 @@ struct DaemonUrl {
     base_path: String,
 }
 
+/// True for text safe to place in an HTTP request line or `Host` header: no
+/// whitespace or control characters (so no CRLF header injection), and none
+/// of the URL delimiters that would change what the text means.
+fn is_plain_url_text(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'?' | b'#' | b'@' | b'\\'))
+}
+
 impl DaemonUrl {
     fn parse(value: &str) -> Result<Self, DaemonError> {
         let rest = value
             .strip_prefix("http://")
             .ok_or_else(|| DaemonError::Url("only http:// URLs are supported".to_owned()))?;
+        if !is_plain_url_text(rest) {
+            return Err(DaemonError::Url(
+                "daemon URL contains whitespace, control characters, credentials, a query, or a fragment"
+                    .to_owned(),
+            ));
+        }
         let (authority, base_path) = rest.split_once('/').map_or((rest, ""), |(a, p)| (a, p));
         let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
             let (host, suffix) = bracketed
@@ -934,6 +948,15 @@ impl DaemonClient {
         if body.len() > MAX_BODY_SIZE {
             return Err(DaemonError::Http("request body too large".to_owned()));
         }
+        let path = self.url.path(path);
+        let host = match &self.host_header {
+            Some(host) if !is_plain_url_text(host) || host.is_empty() => {
+                return Err(DaemonError::Url("invalid Host header override".to_owned()));
+            }
+            Some(host) => host.clone(),
+            None if self.url.host.contains(':') => format!("[{}]:{}", self.url.host, self.url.port),
+            None => format!("{}:{}", self.url.host, self.url.port),
+        };
         let started = Instant::now();
         let address = (self.url.host.as_str(), self.url.port)
             .to_socket_addrs()?
@@ -942,12 +965,6 @@ impl DaemonClient {
         let mut stream = TcpStream::connect_timeout(&address, self.remaining(started)?)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
-        let path = self.url.path(path);
-        let host = match &self.host_header {
-            Some(host) => host.clone(),
-            None if self.url.host.contains(':') => format!("[{}]:{}", self.url.host, self.url.port),
-            None => format!("{}:{}", self.url.host, self.url.port),
-        };
         let header = format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: zephyr-rs/0.1\r\nAccept: application/octet-stream, application/json\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
             body.len()
@@ -995,19 +1012,19 @@ impl DaemonClient {
         });
         if chunked {
             // Reverse proxies may re-frame zephyrd answers; zephyrd itself
-            // always sends Content-Length.
+            // always sends Content-Length. Each read is decoded once, so a
+            // body trickled in small segments costs linear work.
+            let mut decoder = ChunkedDecoder::default();
+            let mut pending = body_bytes;
             loop {
-                if let Some(decoded) = decode_chunked(&body_bytes)? {
-                    return Ok(decoded);
-                }
-                if body_bytes.len() > MAX_BODY_SIZE {
-                    return Err(DaemonError::Http("response body too large".to_owned()));
+                if decoder.feed(&pending)? {
+                    return Ok(decoder.decoded);
                 }
                 let count = stream.read(&mut buffer)?;
                 if count == 0 {
                     return Err(DaemonError::Http("truncated chunked body".to_owned()));
                 }
-                body_bytes.extend_from_slice(&buffer[..count]);
+                pending = buffer[..count].to_vec();
                 let _ = self.remaining(started)?;
             }
         }
@@ -1052,33 +1069,79 @@ fn check_status(status: &str, reason: &str) -> Result<(), DaemonError> {
     }
 }
 
-/// Decode a complete chunked body, or `Ok(None)` when more bytes are needed.
-fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, DaemonError> {
-    let mut decoded = Vec::new();
-    let mut position = 0;
-    loop {
-        let Some(line_end) = find_bytes(&raw[position..], b"\r\n") else {
-            return Ok(None);
-        };
-        let size_text = std::str::from_utf8(&raw[position..position + line_end])
-            .map_err(|_| DaemonError::Http("invalid chunk size".to_owned()))?;
-        let size_text = size_text.split(';').next().unwrap_or_default().trim();
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| DaemonError::Http("invalid chunk size".to_owned()))?;
-        if size > MAX_BODY_SIZE || decoded.len() + size > MAX_BODY_SIZE {
-            return Err(DaemonError::Http("response body too large".to_owned()));
+/// Longest chunk-size line (size, extensions) accepted.
+const MAX_CHUNK_LINE: usize = 1024;
+
+/// Incremental `Transfer-Encoding: chunked` decoder. Bytes are fed as they
+/// arrive; consumed input is dropped, so nothing is ever re-parsed.
+#[derive(Debug, Default)]
+struct ChunkedDecoder {
+    /// Undecoded input, starting at a chunk-size line (or the trailer).
+    raw: Vec<u8>,
+    /// Decoded body so far.
+    decoded: Vec<u8>,
+    /// The zero-size last chunk was seen; only the trailer remains.
+    last_chunk: bool,
+}
+
+impl ChunkedDecoder {
+    /// Feed bytes; `Ok(true)` once the complete body has been decoded.
+    fn feed(&mut self, bytes: &[u8]) -> Result<bool, DaemonError> {
+        let malformed = |reason: &str| DaemonError::Http(format!("invalid chunked body: {reason}"));
+        self.raw.extend_from_slice(bytes);
+        loop {
+            if self.last_chunk {
+                // trailer-section CRLF: either an empty line right away, or
+                // trailer fields ending in an empty line.
+                if self.raw.starts_with(b"\r\n") || find_bytes(&self.raw, b"\r\n\r\n").is_some() {
+                    return Ok(true);
+                }
+                if self.raw.len() > MAX_HEADER_SIZE {
+                    return Err(malformed("trailer too large"));
+                }
+                return Ok(false);
+            }
+            let Some(line_end) = find_bytes(&self.raw, b"\r\n") else {
+                if self.raw.len() > MAX_CHUNK_LINE {
+                    return Err(malformed("chunk size line too long"));
+                }
+                return Ok(false);
+            };
+            let size_text =
+                std::str::from_utf8(&self.raw[..line_end]).map_err(|_| malformed("chunk size"))?;
+            let size_text = size_text.split(';').next().unwrap_or_default().trim();
+            if size_text.is_empty() || !size_text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err(malformed("chunk size"));
+            }
+            let size = usize::from_str_radix(size_text, 16).map_err(|_| malformed("chunk size"))?;
+            if size > MAX_BODY_SIZE || self.decoded.len() + size > MAX_BODY_SIZE {
+                return Err(DaemonError::Http("response body too large".to_owned()));
+            }
+            let data_start = line_end + 2;
+            if size == 0 {
+                self.raw.drain(..data_start);
+                self.last_chunk = true;
+                continue;
+            }
+            let data_end = data_start + size;
+            if self.raw.len() < data_end + 2 {
+                return Ok(false);
+            }
+            if &self.raw[data_end..data_end + 2] != b"\r\n" {
+                return Err(malformed("chunk data is not followed by CRLF"));
+            }
+            self.decoded
+                .extend_from_slice(&self.raw[data_start..data_end]);
+            self.raw.drain(..data_end + 2);
         }
-        let data_start = position + line_end + 2;
-        if size == 0 {
-            return Ok(Some(decoded));
-        }
-        let data_end = data_start + size;
-        if raw.len() < data_end + 2 {
-            return Ok(None);
-        }
-        decoded.extend_from_slice(&raw[data_start..data_end]);
-        position = data_end + 2;
     }
+}
+
+/// Decode a complete chunked body, or `Ok(None)` when more bytes are needed.
+#[cfg(test)]
+fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, DaemonError> {
+    let mut decoder = ChunkedDecoder::default();
+    Ok(decoder.feed(raw)?.then_some(decoder.decoded))
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1104,6 +1167,67 @@ mod tests {
         let url = DaemonUrl::parse("http://127.0.0.1:17767").unwrap();
         assert_eq!(url.path("/json_rpc"), "/json_rpc");
         assert!(DaemonUrl::parse("https://example.com").is_err());
+    }
+
+    /// `ZEPH-RS-22`: chunk data must be followed by CRLF, sizes are hex
+    /// digits only, and feeding a body byte by byte decodes it exactly once.
+    #[test]
+    fn zeph_rs_22_chunked_framing_is_strict_and_incremental() {
+        assert!(decode_chunked(b"4\r\nWikiXX5\r\npedia\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"+4\r\nWiki\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(b"\r\nWiki\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked(&[b'1'; MAX_CHUNK_LINE + 1]).is_err());
+        assert_eq!(
+            decode_chunked(b"4\r\nWiki\r\n0\r\nX-Trailer: 1\r\n\r\n")
+                .unwrap()
+                .unwrap(),
+            b"Wiki"
+        );
+        // Without the final empty line the body is not complete yet.
+        assert_eq!(decode_chunked(b"4\r\nWiki\r\n0\r\n").unwrap(), None);
+
+        let mut body = Vec::new();
+        let mut expected = Vec::new();
+        for index in 0..2_000_u32 {
+            let data = index.to_le_bytes();
+            body.extend_from_slice(format!("{:x}\r\n", data.len()).as_bytes());
+            body.extend_from_slice(&data);
+            body.extend_from_slice(b"\r\n");
+            expected.extend_from_slice(&data);
+        }
+        body.extend_from_slice(b"0\r\n\r\n");
+        let mut decoder = ChunkedDecoder::default();
+        let mut done = false;
+        for byte in &body {
+            assert!(!done);
+            done = decoder.feed(std::slice::from_ref(byte)).unwrap();
+            // Consumed input is dropped: the buffer never holds more than one
+            // partial chunk.
+            assert!(decoder.raw.len() < 16);
+        }
+        assert!(done);
+        assert_eq!(decoder.decoded, expected);
+    }
+
+    /// `ZEPH-RS-22`: a daemon URL or Host override cannot inject header lines
+    /// or smuggle credentials, queries, or fragments.
+    #[test]
+    fn zeph_rs_22_daemon_urls_reject_injection() {
+        for bad in [
+            "http://127.0.0.1:17767/\r\nX-Injected: 1",
+            "http://127.0.0.1:17767 /x",
+            "http://user:pass@127.0.0.1:17767",
+            "http://127.0.0.1:17767/json?x=1",
+            "http://127.0.0.1:17767/#frag",
+            "http://127.0.0.1\n:17767",
+        ] {
+            assert!(DaemonUrl::parse(bad).is_err(), "{bad:?}");
+        }
+        assert!(DaemonUrl::parse("http://node.example:17767/rpc").is_ok());
+        let client = DaemonClient::new("http://127.0.0.1:1", Duration::from_millis(50))
+            .unwrap()
+            .with_host_header("evil\r\nX-Injected: 1");
+        assert!(matches!(client.get_info(), Err(DaemonError::Url(_))));
     }
 
     #[test]

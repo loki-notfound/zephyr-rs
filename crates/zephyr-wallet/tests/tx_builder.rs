@@ -72,7 +72,8 @@ impl Wallet {
             self.scanner.view_secret(),
             major,
             minor,
-        );
+        )
+        .unwrap();
         Address {
             network: Network::Mainnet,
             kind: AddressKind::Subaddress,
@@ -129,6 +130,7 @@ impl MockChain {
         let derivation = key_derivation(&target.view, &tx_secret).unwrap();
         let amount_key = derivation_to_secret_key(&derivation, 0);
         let key = derive_public_key(&derivation, 0, &target.spend).unwrap();
+        let commitment = CommitmentOpening::new(commitment_mask(&amount_key), amount).commitment();
         let tx = ScannableTransaction {
             hash: Hash([seed as u8; 32]),
             tx_public_key: tx_public,
@@ -140,6 +142,7 @@ impl MockChain {
                 view_tag: derive_view_tag(&derivation, 0),
                 amount: 0,
                 rct_amount: Some(encode_ecdh_v2(amount, &amount_key)),
+                out_pk: Some(commitment),
             }],
             coinbase: false,
             unlock_time: 0,
@@ -148,7 +151,6 @@ impl MockChain {
         assert_eq!(owned.len(), 1);
         let mut output = owned.remove(0);
         assert_eq!(output.amount, amount);
-        let commitment = CommitmentOpening::new(commitment_mask(&amount_key), amount).commitment();
         // Place the real output deep inside the asset's distribution.
         let list = self.outputs.get_mut(&asset).unwrap();
         let asset_index = (seed * 37 + 101) % (list.len() as u64 - 50);
@@ -599,6 +601,10 @@ impl OutputSource for DuplicatingChain {
 /// distinct global index, whatever the daemon returns. Otherwise a ring
 /// carries a zero relative offset, which marks the transaction as built by a
 /// manipulated wallet and is rejected by the network.
+///
+/// A daemon reusing global ids for different requested indices is now
+/// refused outright (`ZR-16`): asset-specific indices and global ids rise
+/// together, so a reply that breaks that order is attacker-chosen.
 #[test]
 fn rings_never_repeat_a_global_index_from_a_hostile_daemon() {
     let mut chain = DuplicatingChain(MockChain::new());
@@ -614,15 +620,158 @@ fn rings_never_repeat_a_global_index_from_a_hostile_daemon() {
         }],
     );
     let builder = TxBuilder::new(&sender.scanner, &sender.tracker).unwrap();
-    // Half of the decoys stay distinct, which is plenty to fill a ring.
-    let built = builder
+    let error = builder
         .transfer(&req, &mut chain)
-        .expect("enough distinct decoys remain");
-    for input in &built.tx.prefix.vin {
-        let TxIn::Key { key_offsets, .. } = input else {
-            panic!("RingCT inputs are key inputs");
-        };
-        assert_eq!(key_offsets.len(), DEFAULT_RING_SIZE);
-        assert!(key_offsets.iter().skip(1).all(|offset| *offset != 0));
+        .expect_err("a reply with repeated global ids is refused");
+    assert!(error.to_string().contains("out of order"), "{error}");
+}
+
+/// C++ `Blockchain::check_fee` for a transaction carrying `fee` in `asset`
+/// with `tvc.pr` (empty for transfers) and the minimum `needed` ZPH fee.
+fn cxx_check_fee(asset: Asset, fee: u64, pr: &PricingRecord, needed: u64) -> bool {
+    let zeph_fee = zephyr_djed::fee_in_zeph_equivalent(asset.ticker(), fee, pr, HF_VERSION_V11);
+    zeph_fee != 0 && zeph_fee >= needed - needed / 50
+}
+
+/// `ZEPH-RS-13` (verified against C++, not changed): same-asset `ZSD`,
+/// `ZRS`, and `ZYS` transfers pay the ZPH-denominated fee number in the
+/// transferred asset. wallet2 converts only when `source_asset !=
+/// dest_asset`, and for a transfer the daemon's `tvc.pr` is empty, so
+/// `get_fee_in_zeph_equivalent` returns the fee unchanged before
+/// `check_fee`. With this pricing record the conversion would change every
+/// fee, which is exactly what must not happen.
+#[test]
+fn zeph_rs_13_same_asset_fees_match_cxx_check_fee() {
+    let pr = pricing_record();
+    let empty = PricingRecord::default();
+    let mut chain = MockChain::new();
+    let mut sender = Wallet::new(170);
+    let recipient = Wallet::new(171);
+    for (seed, asset) in [Asset::Zsd, Asset::Zrs, Asset::Zys].iter().enumerate() {
+        chain.fund(&mut sender, *asset, 30 * COIN, 80 + seed as u64, 0);
+        chain.fund(&mut sender, *asset, 5 * COIN, 90 + seed as u64, 0);
     }
+    for asset in [Asset::Zsd, Asset::Zrs, Asset::Zys] {
+        let req = request(
+            asset,
+            asset,
+            vec![Destination {
+                address: recipient.address(),
+                amount: 2 * COIN,
+            }],
+        );
+        let builder = TxBuilder::new(&sender.scanner, &sender.tracker).unwrap();
+        let built = builder.transfer(&req, &mut chain).unwrap();
+        built.verify().unwrap();
+        let needed = zephyr_wallet::tx_builder::calculate_fee_from_weight(
+            req.fee.base_fee,
+            built.weight,
+            req.fee.quantization_mask,
+        );
+        assert_eq!(built.fee, needed, "{asset}");
+        assert_ne!(
+            zephyr_djed::fee_in_asset_equivalent(asset.ticker(), needed, &pr, HF_VERSION_V11),
+            needed,
+            "the pricing record would change the fee for {asset}"
+        );
+        assert!(cxx_check_fee(asset, built.fee, &empty, needed), "{asset}");
+
+        let swept = builder
+            .sweep_all(&req, &mut chain, recipient.address(), 2, 0)
+            .unwrap();
+        for tx in &swept {
+            tx.verify().unwrap();
+            let needed = zephyr_wallet::tx_builder::calculate_fee_from_weight(
+                req.fee.base_fee,
+                tx.weight,
+                req.fee.quantization_mask,
+            );
+            assert_eq!(tx.fee, needed, "sweep {asset}");
+            assert!(
+                cxx_check_fee(asset, tx.fee, &empty, needed),
+                "sweep {asset}"
+            );
+        }
+    }
+}
+
+/// Conversions pay `get_fee_in_asset_equivalent` of the ZPH fee in the
+/// source asset, which C++ converts back with the transaction's pricing
+/// record before `check_fee`.
+#[test]
+fn conversion_fees_are_asset_equivalent() {
+    let pr = pricing_record();
+    for (seed, (source, destination)) in [
+        (Asset::Zsd, Asset::Zys),
+        (Asset::Zrs, Asset::Zph),
+        (Asset::Zph, Asset::Zsd),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mut chain = MockChain::new();
+        let mut wallet = Wallet::new(180 + seed as u64);
+        chain.fund(&mut wallet, *source, 40 * COIN, 100 + seed as u64, 0);
+        let req = request(
+            *source,
+            *destination,
+            vec![Destination {
+                address: wallet.address(),
+                amount: COIN,
+            }],
+        );
+        let builder = TxBuilder::new(&wallet.scanner, &wallet.tracker).unwrap();
+        let built = builder.transfer(&req, &mut chain).unwrap();
+        let needed = zephyr_wallet::tx_builder::calculate_fee_from_weight(
+            req.fee.base_fee,
+            built.weight,
+            req.fee.quantization_mask,
+        );
+        let expected =
+            zephyr_djed::fee_in_asset_equivalent(source.ticker(), needed, &pr, HF_VERSION_V11);
+        assert!(built.fee >= expected, "{source}->{destination}");
+        assert!(
+            cxx_check_fee(*source, built.fee, &pr, needed),
+            "{source}->{destination}"
+        );
+    }
+}
+
+/// `ZEPH-RS-23`: `sweep_all` to an integrated address over several outputs
+/// carries the payment id once (encrypted in extra) instead of failing with
+/// "a single payment id is allowed per transaction".
+#[test]
+fn zeph_rs_23_sweep_all_to_an_integrated_address_with_many_outputs() {
+    let mut chain = MockChain::new();
+    let mut sender = Wallet::new(190);
+    let recipient = Wallet::new(191);
+    for seed in 0..2 {
+        chain.fund(&mut sender, Asset::Zph, 3 * COIN, 110 + seed, 0);
+    }
+    let mut integrated = recipient.address();
+    integrated.kind = AddressKind::Integrated;
+    integrated.payment_id = Some(*b"sweep-id");
+    let req = request(Asset::Zph, Asset::Zph, Vec::new());
+    let builder = TxBuilder::new(&sender.scanner, &sender.tracker).unwrap();
+    let built = builder
+        .sweep_all(&req, &mut chain, integrated, 4, 0)
+        .expect("multi-output sweep to an integrated address");
+    assert_eq!(built.len(), 1);
+    let tx = &built[0];
+    tx.verify().unwrap();
+    assert_eq!(tx.tx.prefix.vout.len(), 4);
+    // One encrypted payment id nonce, decryptable by the recipient.
+    let extra = &tx.tx.prefix.extra;
+    assert_eq!(extra[33..36], [0x02, 0x09, 0x01]);
+    let mut encrypted = [0_u8; 8];
+    encrypted.copy_from_slice(&extra[36..44]);
+    let tx_public = PublicKey(extra[1..33].try_into().unwrap());
+    let decrypted =
+        encrypt_payment_id(encrypted, &tx_public, recipient.scanner.view_secret()).unwrap();
+    assert_eq!(&decrypted, b"sweep-id");
+    let got: u64 = received(&recipient, &tx.tx)
+        .iter()
+        .map(|(_, amount)| amount)
+        .sum();
+    assert_eq!(got, tx.amount);
 }

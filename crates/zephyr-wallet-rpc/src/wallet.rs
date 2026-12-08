@@ -10,17 +10,18 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use zephyr_crypto::{
-    encrypt_payment_id, from_hex, public_key_from_secret, subaddress_public_keys, to_hex, Address,
-    AddressKind, Hash, KeyImage, PublicKey, SecretKey,
+    check_key, encrypt_payment_id, from_hex, public_key_from_secret, to_hex, Address, AddressKind,
+    Hash, PublicKey, SecretKey,
 };
 use zephyr_djed::CirculatingSupply;
 use zephyr_oracle::PricingRecord;
-use zephyr_primitives::types::{Block, Transaction, TxIn};
-use zephyr_primitives::{Asset, Network, AUDIT_FORK_HEIGHT};
+use zephyr_primitives::types::{Block, Transaction};
+use zephyr_primitives::{Asset, Network, Reader, AUDIT_FORK_HEIGHT};
 use zephyr_wallet::{
-    BalanceTracker, BuiltTransaction, ConversionContext, Destination, FeeParams, OutputSource,
-    OwnedOutput, RingMember, ScannableTransaction, TransferKind, TransferRecord, TransferRequest,
-    TxBuilder, WalletError, WalletScanner, WalletStore, DEFAULT_RING_SIZE,
+    transaction_key_images, BalanceTracker, BuiltTransaction, ConversionContext, Destination,
+    FeeParams, OutputSource, OwnedOutput, RingMember, ScannableTransaction, TransferKind,
+    TransferRecord, TransferRequest, TxBuilder, WalletError, WalletScanner, WalletStore,
+    DEFAULT_RING_SIZE,
 };
 
 use crate::daemon::{
@@ -34,6 +35,14 @@ pub const SUBADDRESS_LOOKAHEAD_MAJOR: u32 = 50;
 pub const SUBADDRESS_LOOKAHEAD_MINOR: u32 = 200;
 /// `FEE_ESTIMATE_GRACE_BLOCKS`.
 pub const FEE_ESTIMATE_GRACE_BLOCKS: u64 = 10;
+/// Default ceiling on the per-byte fee a daemon may ask for: 100 times
+/// `FEE_PER_BYTE`. Honest `get_fee_estimate` answers sit far below it at
+/// every priority; a hostile daemon cannot make a transfer burn more.
+pub const DEFAULT_MAX_FEE_PER_BYTE: u64 = 100 * zephyr_wallet::tx_builder::FEE_PER_BYTE;
+/// `get_fee_quantization_mask`: `10^(CRYPTONOTE_DISPLAY_DECIMAL_POINT -
+/// PER_KB_FEE_QUANTIZATION_DECIMALS)`, a constant in C++. A larger mask
+/// would round every fee up to a hostile daemon's chosen step.
+pub const MAX_FEE_QUANTIZATION_MASK: u64 = 10_000;
 
 /// Chain access used by the wallet.
 pub trait Daemon: Send {
@@ -309,8 +318,11 @@ pub struct WalletService {
     store: WalletStore,
     state: ServiceState,
     daemon: Box<dyn Daemon>,
-    /// Restricted RPC mode denies key export.
+    /// `--restricted-rpc`: spending, key export, and state-changing methods
+    /// are denied (see [`crate::rpc::RESTRICTED_METHODS`]).
     pub restricted: bool,
+    /// Highest per-byte fee accepted from the daemon's fee estimate.
+    pub max_fee_per_byte: u64,
 }
 
 /// Adapter from [`Daemon`] to the builder's [`OutputSource`].
@@ -387,6 +399,12 @@ impl WalletService {
         state
             .account_tags
             .resize(state.accounts.len(), String::new());
+        if !check_key(&keys.spend_public) {
+            return Err(ServiceError::new(
+                codes::UNKNOWN_ERROR,
+                "wallet spend public key is not a valid point",
+            ));
+        }
         let scanner = Self::build_scanner(&keys, &state);
         Ok(Self {
             keys,
@@ -395,15 +413,58 @@ impl WalletService {
             state,
             daemon,
             restricted: false,
+            max_fee_per_byte: DEFAULT_MAX_FEE_PER_BYTE,
         })
     }
 
+    /// True in `--restricted-rpc` mode.
+    #[must_use]
+    pub const fn is_restricted(&self) -> bool {
+        self.restricted
+    }
+
+    /// Lookahead accounts scanned for: the created ones plus 50.
+    fn lookahead_majors(state: &ServiceState) -> u32 {
+        (state.accounts.len() as u32).max(1) + SUBADDRESS_LOOKAHEAD_MAJOR
+    }
+
+    /// Lookahead minor indexes scanned for in `major`: created plus 200.
+    fn lookahead_minors(state: &ServiceState, major: u32) -> u32 {
+        let created = state.accounts.get(major as usize).map_or(0, Vec::len) as u32;
+        created.max(1) + SUBADDRESS_LOOKAHEAD_MINOR
+    }
+
+    /// Register only the subaddresses the lookahead gained since `before`
+    /// (the `(majors, minors per major)` of the previous state). Growing the
+    /// lookahead costs one derivation per new index, never a rebuild of the
+    /// whole table, so `create_address` with a large count stays linear.
+    fn extend_lookahead(&mut self, before: &(u32, Vec<u32>)) {
+        let (old_majors, old_minors) = before;
+        for major in 0..Self::lookahead_majors(&self.state) {
+            let from = if major < *old_majors {
+                old_minors.get(major as usize).copied().unwrap_or(0)
+            } else {
+                0
+            };
+            for minor in from..Self::lookahead_minors(&self.state, major) {
+                let _ = self.scanner.register_subaddress(major, minor);
+            }
+        }
+    }
+
+    fn lookahead_snapshot(&self) -> (u32, Vec<u32>) {
+        let majors = Self::lookahead_majors(&self.state);
+        let minors = (0..majors)
+            .map(|major| Self::lookahead_minors(&self.state, major))
+            .collect();
+        (majors, minors)
+    }
+
     fn build_scanner(keys: &WalletKeys, state: &ServiceState) -> WalletScanner {
-        let majors = (state.accounts.len() as u32).max(1) + SUBADDRESS_LOOKAHEAD_MAJOR;
+        let majors = Self::lookahead_majors(state);
         let mut indexes = Vec::new();
         for major in 0..majors {
-            let created = state.accounts.get(major as usize).map_or(0, Vec::len) as u32;
-            let minors = created.max(1) + SUBADDRESS_LOOKAHEAD_MINOR;
+            let minors = Self::lookahead_minors(state, major);
             for minor in 0..minors {
                 if (major, minor) != (0, 0) {
                     indexes.push((major, minor));
@@ -478,12 +539,11 @@ impl WalletService {
         if (major, minor) == (0, 0) {
             return self.scanner.primary_address();
         }
-        let (spend, view) = subaddress_public_keys(
-            &self.keys.spend_public,
-            &self.keys.view_secret,
-            major,
-            minor,
-        );
+        // `open` verified the spend public key, so derivation cannot fail;
+        // the primary address is returned rather than panicking if it did.
+        let Ok((spend, view)) = self.scanner.subaddress_keys(major, minor) else {
+            return self.scanner.primary_address();
+        };
         Address {
             network: self.keys.network,
             kind: AddressKind::Subaddress,
@@ -534,9 +594,15 @@ impl WalletService {
                     "account index is out of bound",
                 )
             })?;
+        let before_len = labels.len();
         labels.push(label.to_owned());
         let index = labels.len() as u32 - 1;
-        self.scanner = Self::build_scanner(&self.keys, &self.state);
+        // Only this account's lookahead grows, by at most one index.
+        let created_before = (before_len as u32).max(1);
+        let from = created_before + SUBADDRESS_LOOKAHEAD_MINOR;
+        for minor in from..Self::lookahead_minors(&self.state, account) {
+            let _ = self.scanner.register_subaddress(account, minor);
+        }
         Ok(index)
     }
 
@@ -652,7 +718,50 @@ impl WalletService {
                 break;
             }
         }
+        self.expire_pending_spends();
         Ok((fetched, received))
+    }
+
+    /// Release the inputs of submitted transactions that never confirmed.
+    ///
+    /// A spend unconfirmed for [`zephyr_wallet::PENDING_SPEND_EXPIRY_BLOCKS`]
+    /// is checked with the daemon. When the daemon no longer knows the
+    /// transaction (dropped from the pool, or a conversion whose pricing
+    /// record expired), its key images are released and its history entry
+    /// becomes `failed`, instead of the funds staying locked until a full
+    /// rescan. A transaction still in the pool, or a daemon that cannot be
+    /// asked, keeps the spend pending.
+    fn expire_pending_spends(&mut self) {
+        let stale = self.tracker().stale_pending_txids(self.height());
+        if stale.is_empty() {
+            return;
+        }
+        let txids: Vec<String> = stale.iter().map(|txid| to_hex(&txid.0)).collect();
+        let Ok(known) = self.daemon.get_transactions(&txids) else {
+            return;
+        };
+        let alive: HashSet<String> = known
+            .iter()
+            .filter(|tx| tx.in_pool || tx.block_height > 0)
+            .map(|tx| tx.tx_hash.clone())
+            .collect();
+        let mut changed = false;
+        for (txid, hex) in stale.iter().zip(&txids) {
+            if !alive.contains(hex) {
+                changed |= self.store.tracker_mut().fail_pending_transaction(txid) > 0;
+            }
+        }
+        if changed {
+            self.persist_best_effort();
+        }
+    }
+
+    /// Persist after a state change that must survive a crash; a failure is
+    /// reported but does not undo the change already made in memory.
+    fn persist_best_effort(&mut self) {
+        if let Err(error) = self.store() {
+            eprintln!("failed to store wallet: {}", error.message);
+        }
     }
 
     #[allow(clippy::too_many_lines)]
@@ -688,29 +797,62 @@ impl WalletService {
                 }
                 None => {}
             }
+            // The block must extend the chain the wallet holds. Together with
+            // the id check above this binds every block to its parent.
+            if height > 0 {
+                let parent = self.state.block_ids.get(height as usize - 1);
+                if parent != Some(&to_hex(&block.header.prev_id)) {
+                    return Err(decode("a block that does not link to its parent"));
+                }
+            }
             if entry.txs.len() != block.tx_hashes.len() {
                 return Err(decode("a block with missing transactions"));
             }
             let mut transactions = Vec::with_capacity(entry.txs.len() + 1);
             transactions.push(block.miner_tx.clone());
-            for blob in &entry.txs {
-                transactions.push(
-                    Transaction::from_bytes(blob).map_err(|_| decode("an invalid transaction"))?,
-                );
+            for (blob, expected) in entry.txs.iter().zip(&block.tx_hashes) {
+                let tx =
+                    Transaction::from_bytes(blob).map_err(|_| decode("an invalid transaction"))?;
+                // The block id commits to `tx_hashes`, not to the blobs: a
+                // daemon (or anyone on the plaintext link) could otherwise
+                // pair a genuine block with substituted transactions.
+                if tx.hash() != *expected {
+                    return Err(decode("a transaction that does not match the block"));
+                }
+                transactions.push(tx);
             }
-            let global = response.output_indices.get(offset);
-            let per_asset = response.asset_type_output_indices.get(offset);
+            // wallet2 refuses responses whose output index lists do not match
+            // the transactions; defaulting a missing index to zero would
+            // record outputs that can never be spent.
+            let (Some(global), Some(per_asset)) = (
+                response.output_indices.get(offset),
+                response.asset_type_output_indices.get(offset),
+            ) else {
+                return Err(decode("a block without output indices"));
+            };
+            if global.indices.len() != transactions.len()
+                || per_asset.indices.len() != transactions.len()
+            {
+                return Err(decode(
+                    "output indices for the wrong number of transactions",
+                ));
+            }
             for (tx_index, tx) in transactions.iter().enumerate() {
-                let global_indices = global.and_then(|block| block.indices.get(tx_index));
-                let asset_indices = per_asset.and_then(|block| block.indices.get(tx_index));
+                let global_indices = global.indices[tx_index].indices.as_slice();
+                let asset_indices = per_asset.indices[tx_index].indices.as_slice();
+                if global_indices.len() != tx.prefix.vout.len()
+                    || asset_indices.len() != tx.prefix.vout.len()
+                {
+                    return Err(decode("output indices that do not match the outputs"));
+                }
                 self.process_transaction(
                     tx,
                     height,
                     block.header.timestamp,
-                    global_indices.map(|i| i.indices.as_slice()),
-                    asset_indices.map(|i| i.indices.as_slice()),
+                    global_indices,
+                    asset_indices,
                     received,
-                )?;
+                );
             }
             let reward = zph_coinbase_reward(&block.miner_tx);
             if reward > 0 {
@@ -722,16 +864,25 @@ impl WalletService {
         Ok(processed)
     }
 
+    /// Apply one transaction of a block. Nothing here can fail the refresh:
+    /// a transaction the wallet cannot parse, whose public key is missing or
+    /// not a point, or that spends one key image twice pays this wallet
+    /// nothing (`wallet2` logs and skips it), and the next block still
+    /// syncs. Spent key images are always applied when they are valid.
+    #[allow(clippy::too_many_lines)]
     fn process_transaction(
         &mut self,
         tx: &Transaction,
         height: u64,
         timestamp: u64,
-        global_indices: Option<&[u64]>,
-        asset_indices: Option<&[u64]>,
+        global_indices: &[u64],
+        asset_indices: &[u64],
         received: &mut bool,
-    ) -> Result<(), ServiceError> {
+    ) {
         let txid = Hash(tx.hash());
+        let Some(key_images) = transaction_key_images(tx) else {
+            return;
+        };
         let fee = if tx.is_coinbase() {
             0
         } else {
@@ -741,61 +892,75 @@ impl WalletService {
         let mut spent_total = 0_u64;
         let mut spent_asset = None;
         let mut spent_subaddresses = Vec::new();
-        for input in &tx.prefix.vin {
-            if let TxIn::Key { k_image, .. } = input {
-                let image = KeyImage(*k_image);
-                let Some(output) = self
-                    .tracker()
-                    .outputs()
-                    .find(|output| output.key_image == Some(image))
-                else {
-                    continue;
-                };
-                spent_total = spent_total.saturating_add(output.amount);
-                spent_asset = Some(output.asset);
-                let index = output.subaddress.unwrap_or((0, 0));
-                if !spent_subaddresses.contains(&index) {
-                    spent_subaddresses.push(index);
-                }
-                // Only our own key images are tracked; a pending spend recorded
-                // at submission is moved to its confirmation height.
-                self.store
-                    .tracker_mut()
-                    .confirm_spent_key_image(image, height);
+        for image in key_images {
+            let Some(output) = self
+                .tracker()
+                .outputs()
+                .find(|output| output.key_image == Some(image))
+            else {
+                continue;
+            };
+            spent_total = spent_total.saturating_add(output.amount);
+            spent_asset = Some(output.asset);
+            let index = output.subaddress.unwrap_or((0, 0));
+            if !spent_subaddresses.contains(&index) {
+                spent_subaddresses.push(index);
             }
+            // Only our own key images are tracked; a pending spend recorded
+            // at submission is moved to its confirmation height.
+            self.store
+                .tracker_mut()
+                .confirm_spent_key_image(image, height);
         }
         // Incoming.
-        let candidate =
-            ScannableTransaction::from_transaction(tx).map_err(|error| wallet_error(&error))?;
-        let owned = self
-            .scanner
-            .scan_transaction(&candidate, height)
-            .map_err(|error| wallet_error(&error))?;
+        let candidate = ScannableTransaction::from_transaction(tx).ok();
+        let owned = candidate
+            .as_ref()
+            .and_then(|candidate| self.scanner.scan_transaction(candidate, height).ok())
+            .unwrap_or_default();
         let mut incoming: IncomingTotals = BTreeMap::new();
         for mut output in owned {
             let index = output.output_index as usize;
-            output.set_output_indices(
-                global_indices
-                    .and_then(|indices| indices.get(index))
-                    .copied()
-                    .unwrap_or(0),
-                asset_indices
-                    .and_then(|indices| indices.get(index))
-                    .copied()
-                    .unwrap_or(0),
-            );
+            let (Some(global), Some(asset_specific)) =
+                (global_indices.get(index), asset_indices.get(index))
+            else {
+                continue;
+            };
+            output.set_output_indices(*global, *asset_specific);
             let subaddress = output.subaddress.unwrap_or((0, 0));
+            let (asset, amount) = (output.asset, output.amount);
+            if self.store.tracker_mut().insert(output) == zephyr_wallet::InsertOutcome::Ignored {
+                // A rescan of a known output, or a duplicate one-time key
+                // (burning bug) that must not be credited twice.
+                continue;
+            }
             self.expand_subaddresses(subaddress);
-            let entry = incoming.entry((output.asset, subaddress)).or_default();
-            entry.0 = entry.0.saturating_add(output.amount);
-            entry.1.push(output.amount);
-            self.store.tracker_mut().insert(output);
+            let entry = incoming.entry((asset, subaddress)).or_default();
+            entry.0 = entry.0.saturating_add(amount);
+            entry.1.push(amount);
             *received = true;
         }
-        let payment_id = decrypt_payment_id(tx, &self.keys.view_secret, &candidate.tx_public_key);
+        let payment_id = candidate.as_ref().map_or_else(
+            || "0000000000000000".to_owned(),
+            |candidate| {
+                if spent_total > 0 {
+                    // An outgoing nonce is encrypted for the recipient; the
+                    // sender's view key would decrypt it to garbage.
+                    "0000000000000000".to_owned()
+                } else {
+                    decrypt_payment_id(tx, &self.keys.view_secret, &candidate.tx_public_key)
+                }
+            },
+        );
+        // Change is what comes back to an account that paid; outputs to
+        // another account of this wallet are a real incoming transfer.
+        let spent_majors: Vec<u32> = spent_subaddresses.iter().map(|index| index.0).collect();
+        let is_change = |asset: Asset, subaddress: (u32, u32)| {
+            spent_total > 0 && Some(asset) == spent_asset && spent_majors.contains(&subaddress.0)
+        };
         let change_back: u64 = incoming
             .iter()
-            .filter(|((asset, _), _)| Some(*asset) == spent_asset)
+            .filter(|((asset, subaddress), _)| is_change(*asset, *subaddress))
             .map(|(_, (amount, _))| *amount)
             .fold(0_u64, u64::saturating_add);
         if spent_total > 0 {
@@ -834,8 +999,8 @@ impl WalletService {
             tracker.record_transfer(record);
         }
         for ((asset, subaddress), (amount, amounts)) in incoming {
-            if spent_total > 0 && Some(asset) == spent_asset {
-                continue; // change
+            if is_change(asset, subaddress) {
+                continue;
             }
             let address = self.address(subaddress.0, subaddress.1).encode();
             self.store.tracker_mut().record_transfer(TransferRecord {
@@ -862,10 +1027,10 @@ impl WalletService {
                 double_spend_seen: false,
             });
         }
-        Ok(())
     }
 
     fn expand_subaddresses(&mut self, (major, minor): (u32, u32)) {
+        let before = self.lookahead_snapshot();
         let mut changed = false;
         while self.state.accounts.len() <= major as usize {
             self.state.accounts.push(vec![String::new()]);
@@ -878,7 +1043,7 @@ impl WalletService {
             changed = true;
         }
         if changed {
-            self.scanner = Self::build_scanner(&self.keys, &self.state);
+            self.extend_lookahead(&before);
         }
     }
 
@@ -891,17 +1056,9 @@ impl WalletService {
     ) -> BTreeMap<u32, SubaddressBalance> {
         let height = self.height();
         let mut map: BTreeMap<u32, SubaddressBalance> = BTreeMap::new();
-        let spent: HashSet<KeyImage> = self
-            .tracker()
-            .spent_key_images()
-            .map(|(image, _)| *image)
-            .collect();
-        for output in self.tracker().outputs() {
+        for output in self.tracker().unspent_outputs() {
             let (major, minor) = output.subaddress.unwrap_or((0, 0));
-            if output.asset != asset
-                || major != account
-                || output.key_image.is_some_and(|image| spent.contains(&image))
-            {
+            if output.asset != asset || major != account {
                 continue;
             }
             let entry = map.entry(minor).or_default();
@@ -1041,6 +1198,20 @@ impl WalletService {
             ));
         }
         let fees = self.daemon.fee_estimate()?;
+        let base_fee = fees.base_fee(priority);
+        if base_fee > self.max_fee_per_byte
+            || fees.quantization_mask == 0
+            || fees.quantization_mask > MAX_FEE_QUANTIZATION_MASK
+        {
+            return Err(ServiceError::new(
+                codes::GENERIC_TRANSFER_ERROR,
+                format!(
+                    "daemon fee estimate exceeds the safety ceiling: {base_fee} per byte \
+                     (max {}), quantization mask {} (max {MAX_FEE_QUANTIZATION_MASK})",
+                    self.max_fee_per_byte, fees.quantization_mask
+                ),
+            ));
+        }
         let hf_version = self.daemon.hard_fork_version()?;
         let conversion = if source == destination {
             None
@@ -1066,7 +1237,7 @@ impl WalletService {
             account,
             subaddr_indices,
             fee: FeeParams {
-                base_fee: fees.base_fee(priority),
+                base_fee,
                 quantization_mask: fees.quantization_mask,
             },
             unlock_time,
@@ -1156,42 +1327,79 @@ impl WalletService {
     }
 
     /// Relay (unless `do_not_relay`) and record pending history and keys.
+    ///
+    /// Every transaction secret key is written to disk before anything is
+    /// relayed, so `get_tx_key` proofs survive a crash, a `SIGTERM`, or a
+    /// failure relaying a later transaction of the same batch. Relayed
+    /// transactions and their pending spends are persisted afterwards.
     fn commit(
         &mut self,
         built: &[BuiltTransaction],
         do_not_relay: bool,
     ) -> Result<(), ServiceError> {
         for tx in built {
-            if !do_not_relay {
-                let response = self
-                    .daemon
-                    .send_raw_transaction(&to_hex(&tx.blob()), false)?;
-                if response.not_relayed {
-                    return Err(ServiceError::new(
-                        codes::GENERIC_TRANSFER_ERROR,
-                        "transaction was not relayed",
-                    ));
-                }
-            }
-            let height = self.height();
-            let first_image = tx.spent_key_images.first().copied();
-            let account = self
-                .tracker()
-                .outputs()
-                .find(|output| output.key_image.is_some() && output.key_image == first_image)
-                .and_then(|output| output.subaddress)
-                .unwrap_or((0, 0));
-            let tracker = self.store.tracker_mut();
-            tracker.record_tx_keys(tx.tx_hash, tx.all_tx_keys());
+            self.store
+                .tracker_mut()
+                .record_tx_keys(tx.tx_hash, tx.all_tx_keys());
+        }
+        self.store()?;
+        let mut outcome = Ok(());
+        for tx in built {
             if do_not_relay {
                 continue;
             }
-            for image in &tx.spent_key_images {
-                tracker.record_spent_key_image(*image, height);
+            let relayed = self
+                .daemon
+                .send_raw_transaction(&to_hex(&tx.blob()), false)
+                .map_err(ServiceError::from)
+                .and_then(|response| {
+                    if response.not_relayed {
+                        Err(ServiceError::new(
+                            codes::GENERIC_TRANSFER_ERROR,
+                            "transaction was not relayed",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                });
+            if let Err(error) = relayed {
+                // Earlier transactions of the batch are already out: keep
+                // their pending state and report the failure.
+                outcome = Err(error);
+                break;
             }
+            self.record_pending(tx);
+        }
+        if !do_not_relay {
+            self.persist_best_effort();
+        }
+        outcome
+    }
+
+    /// Mark a relayed transaction's inputs as pending spends and record its
+    /// pending history entry.
+    fn record_pending(&mut self, tx: &BuiltTransaction) {
+        let height = self.height();
+        let first_image = tx.spent_key_images.first().copied();
+        let account = self
+            .tracker()
+            .outputs()
+            .find(|output| output.key_image.is_some() && output.key_image == first_image)
+            .and_then(|output| output.subaddress)
+            .unwrap_or((0, 0));
+        let payment_id = tx
+            .destinations
+            .iter()
+            .find_map(|(address, _)| Address::decode(address).ok()?.payment_id)
+            .map_or_else(|| "0000000000000000".to_owned(), |id| to_hex(&id));
+        let tracker = self.store.tracker_mut();
+        for image in &tx.spent_key_images {
+            tracker.record_pending_spend(*image, tx.tx_hash, height);
+        }
+        {
             tracker.record_transfer(TransferRecord {
                 txid: tx.tx_hash,
-                payment_id: "0000000000000000".to_owned(),
+                payment_id,
                 asset: tx.source_asset,
                 height: 0,
                 timestamp: std::time::SystemTime::now()
@@ -1218,7 +1426,6 @@ impl WalletService {
                 double_spend_seen: false,
             });
         }
-        Ok(())
     }
 }
 
@@ -1290,37 +1497,45 @@ fn time_to_unlock(output: &OwnedOutput, height: u64, adjusted_time: u64) -> (u64
 }
 
 /// Decrypt a short payment id addressed to this wallet; zeros otherwise.
+///
+/// Fields are walked like `parse_tx_extra`: varint lengths (a nonce of 128
+/// bytes or more has a two byte length), every known tag, and a stop at the
+/// first field that does not parse.
 fn decrypt_payment_id(tx: &Transaction, view_secret: &SecretKey, tx_public: &PublicKey) -> String {
-    let extra = &tx.prefix.extra;
-    let mut index = 0;
-    while index < extra.len() {
-        match extra[index] {
-            0x01 => index += 33,
-            0x02 => {
-                let Some(&length) = extra.get(index + 1) else {
-                    break;
-                };
-                let start = index + 2;
-                let end = start + usize::from(length);
-                if length == 9 && extra.get(start) == Some(&0x01) && end <= extra.len() {
-                    let mut id = [0_u8; 8];
-                    id.copy_from_slice(&extra[start + 1..end]);
-                    if let Ok(plain) = encrypt_payment_id(id, tx_public, view_secret) {
-                        return to_hex(&plain);
-                    }
+    let mut reader = Reader::new(&tx.prefix.extra);
+    while reader.remaining() > 0 {
+        let Ok(tag) = reader.read_u8() else {
+            break;
+        };
+        let parsed = match tag {
+            0x00 => break,
+            0x01 => reader.read_array::<32>().map(|_| None),
+            0x02 => reader.read_var_bytes().map(|nonce| Some(nonce.to_vec())),
+            0x03 | 0xde => reader.read_var_bytes().map(|_| None),
+            0x04 => (|| {
+                let count = reader.read_varint()?;
+                for _ in 0..count {
+                    reader.read_array::<32>()?;
                 }
-                if length == 33 && extra.get(start) == Some(&0x00) && end <= extra.len() {
-                    return to_hex(&extra[start + 1..end]);
-                }
-                index = end;
-            }
-            0x04 => {
-                let Some(&count) = extra.get(index + 1) else {
-                    break;
-                };
-                index += 2 + usize::from(count) * 32;
-            }
+                Ok(None)
+            })(),
             _ => break,
+        };
+        let Ok(field) = parsed else {
+            break;
+        };
+        let Some(nonce) = field else {
+            continue;
+        };
+        if nonce.len() == 9 && nonce[0] == 0x01 {
+            let mut id = [0_u8; 8];
+            id.copy_from_slice(&nonce[1..]);
+            if let Ok(plain) = encrypt_payment_id(id, tx_public, view_secret) {
+                return to_hex(&plain);
+            }
+        }
+        if nonce.len() == 33 && nonce[0] == 0x00 {
+            return to_hex(&nonce[1..]);
         }
     }
     "0000000000000000".to_owned()
@@ -1344,7 +1559,7 @@ pub fn keys_from_secrets(
 #[cfg(test)]
 mod security_tests {
     use super::*;
-    use zephyr_primitives::types::{TransactionPrefix, TxOut, TxOutTarget};
+    use zephyr_primitives::types::{TransactionPrefix, TxIn, TxOut, TxOutTarget};
 
     fn coinbase(outputs: &[(&str, u64)]) -> Transaction {
         Transaction {
@@ -1383,6 +1598,32 @@ mod security_tests {
         assert!(check_reorg(5, 899, 1_000).is_err());
         assert!(check_reorg(5, 0, 1_000).is_err());
         assert!(check_reorg(0, 999, 1_000).is_err());
+    }
+
+    /// `ZEPH-RS-19`: extra lengths are varints. A nonce of 128 bytes or
+    /// more (two byte length) and a merge mining tag before the payment id
+    /// nonce used to derail the parser.
+    #[test]
+    fn zeph_rs_19_payment_id_parser_reads_varint_lengths() {
+        let view_secret = SecretKey([5; 32]);
+        let tx_secret = SecretKey([6; 32]);
+        let tx_public = public_key_from_secret(&tx_secret);
+        let view_public = public_key_from_secret(&view_secret);
+        let encrypted = encrypt_payment_id(*b"pay-id-1", &view_public, &tx_secret).unwrap();
+        let mut extra = vec![0x01];
+        extra.extend_from_slice(&tx_public.0);
+        extra.extend_from_slice(&[0x02, 0xc8, 0x01]); // 200 byte nonce
+        extra.extend_from_slice(&[0x00; 200]);
+        extra.extend_from_slice(&[0x03, 33, 0x01]);
+        extra.extend_from_slice(&[0xee; 32]);
+        extra.extend_from_slice(&[0x02, 9, 0x01]);
+        extra.extend_from_slice(&encrypted);
+        let mut tx = coinbase(&[]);
+        tx.prefix.extra = extra;
+        assert_eq!(
+            decrypt_payment_id(&tx, &view_secret, &tx_public),
+            to_hex(b"pay-id-1")
+        );
     }
 
     /// A hostile daemon can serve a coinbase whose outputs sum past

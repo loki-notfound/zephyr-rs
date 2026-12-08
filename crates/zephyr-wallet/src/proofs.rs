@@ -48,7 +48,7 @@ pub fn check_tx_key(
         let output_index = index as u64;
         let key = PublicKey(*key);
         // is_out_to_acc: the main derivation first, then the additional one.
-        let found = [Some(derivation), additional.get(index).copied()]
+        let found = [Some(&derivation), additional.get(index)]
             .into_iter()
             .flatten()
             .find(|candidate| {
@@ -70,7 +70,7 @@ pub fn check_tx_key(
                 let mut masked = [0_u8; 8];
                 masked.copy_from_slice(&ecdh.amount[..8]);
                 let decoded =
-                    decode_ecdh_v2(masked, &derivation_to_secret_key(&found, output_index));
+                    decode_ecdh_v2(masked, &derivation_to_secret_key(found, output_index));
                 let commitment = CommitmentOpening::new(decoded.mask, decoded.amount).commitment();
                 if rct.base.out_pk.get(index) == Some(&commitment.0) {
                     decoded.amount

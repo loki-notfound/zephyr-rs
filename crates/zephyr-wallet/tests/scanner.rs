@@ -29,6 +29,7 @@ fn sample_output(
         view_tag,
         amount: 1_000,
         rct_amount: None,
+        out_pk: None,
     }
 }
 
@@ -62,7 +63,8 @@ fn scanner_claims_primary_and_subaddress_outputs() {
         tx_public_key: tx_public,
         additional_tx_public_keys: Vec::new(),
         outputs: vec![primary, subaddress, foreign],
-        coinbase: false,
+        // Plaintext amounts are only trusted on the miner transaction.
+        coinbase: true,
         unlock_time: 0,
     };
     let owned = scanner.scan_transaction(&tx, 10).unwrap();
@@ -81,7 +83,9 @@ fn tracker_rolls_back_reorg_above_height() {
             output_index: 0,
             asset: Asset::Zph,
             amount: 100,
-            public_key: public_key_from_secret(&secret(9)),
+            // Distinct one-time keys: outputs sharing a key are the burning
+            // bug and are deduplicated by the ledger.
+            public_key: public_key_from_secret(&secret(10 + height as u8)),
             derivation: zephyr_crypto::KeyDerivation([0; 32]),
             subaddress: None,
             height,

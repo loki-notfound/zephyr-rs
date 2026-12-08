@@ -8,7 +8,13 @@
 //! * a total wall-clock deadline per request, so a slow client cannot hold a
 //!   worker by trickling bytes (each read gets only the remaining budget);
 //! * a fixed-size worker pool with a bounded accept queue ([`serve`]); excess
-//!   connections get `503` immediately;
+//!   connections get `503` immediately, and transient `accept()` failures
+//!   (descriptor exhaustion, aborted handshakes) are retried with backoff
+//!   instead of stopping the server;
+//! * strict RFC 9112 framing: every line ends in `CRLF` (a bare `LF` or `CR`
+//!   is rejected, so a proxy and this server can never disagree on where a
+//!   request ends), the request line is exactly `METHOD SP target SP
+//!   HTTP/1.x`, and header names are tokens with no surrounding whitespace;
 //! * RFC 2617 Digest authentication compatible with epee ([`digest`]).
 //!
 //! Nothing in this crate logs request bodies or credentials.
@@ -96,6 +102,9 @@ pub struct HttpRequest {
     pub method: String,
     /// Request path without the query string.
     pub path: String,
+    /// The complete request target as sent, including any query string.
+    /// Digest authentication binds `uri` to this value.
+    pub target: String,
     /// Header names (lower case) and values, in arrival order.
     pub headers: Vec<(String, String)>,
     /// Request body.
@@ -118,10 +127,24 @@ impl HttpRequest {
         let deadline = Instant::now() + limits.request_deadline;
         let mut buffer = Vec::with_capacity(1024);
         let mut chunk = [0_u8; 4096];
+        // Only bytes that arrived since the last read are searched (plus the
+        // three before them, for a terminator split across reads), so a
+        // client dripping one byte at a time costs linear, not quadratic, work.
+        let mut scanned = 0;
         let header_end = loop {
-            if let Some(position) = find_header_end(&buffer) {
+            let end = find_header_end(&buffer, scanned);
+            // Reject a bare LF or CR in the header block as soon as it
+            // arrives, instead of waiting for a CRLF CRLF that a bare-LF
+            // client never sends. Body bytes after the terminator are not
+            // inspected (a JSON body may contain bare newlines).
+            let limit = end.unwrap_or(buffer.len());
+            if bare_line_ending(&buffer[..limit], scanned.saturating_sub(1)) {
+                return Err(ReadError::Malformed);
+            }
+            if let Some(position) = end {
                 break position;
             }
+            scanned = buffer.len();
             if buffer.len() > limits.max_header_bytes {
                 return Err(ReadError::HeaderTooLarge);
             }
@@ -139,25 +162,29 @@ impl HttpRequest {
             return Err(ReadError::HeaderTooLarge);
         }
 
-        let head = std::str::from_utf8(&buffer[..header_end]).map_err(|_| ReadError::Malformed)?;
+        let head_bytes = &buffer[..header_end];
+        if !crlf_only(head_bytes) {
+            return Err(ReadError::Malformed);
+        }
+        let head = std::str::from_utf8(head_bytes).map_err(|_| ReadError::Malformed)?;
         let mut lines = head.split("\r\n");
         let request_line = lines.next().ok_or(ReadError::Malformed)?;
-        let mut parts = request_line.split_whitespace();
-        let method = parts
-            .next()
-            .ok_or(ReadError::Malformed)?
-            .to_ascii_uppercase();
-        let target = parts.next().ok_or(ReadError::Malformed)?;
+        let (method, target) = parse_request_line(request_line).ok_or(ReadError::Malformed)?;
+        let method = method.to_ascii_uppercase();
         let path = target.split('?').next().unwrap_or_default().to_owned();
+        let target = target.to_owned();
 
         let mut headers = Vec::new();
         let mut content_length: Option<usize> = None;
         for line in lines {
-            let Some((name, value)) = line.split_once(':') else {
-                continue;
-            };
-            let name = name.trim().to_ascii_lowercase();
-            let value = value.trim().to_owned();
+            // No colon, an obsolete folded continuation line, or whitespace
+            // in or around the field name: all are smuggling shapes.
+            let (name, value) = line.split_once(':').ok_or(ReadError::Malformed)?;
+            if !is_token(name) {
+                return Err(ReadError::Malformed);
+            }
+            let name = name.to_ascii_lowercase();
+            let value = value.trim_matches([' ', '\t']).to_owned();
             if name == "content-length" {
                 // Digits only (no sign, no list), and every repetition must
                 // agree: conflicting lengths are the request smuggling shape.
@@ -191,6 +218,7 @@ impl HttpRequest {
         Ok(Self {
             method,
             path,
+            target,
             headers,
             body,
         })
@@ -227,8 +255,60 @@ fn read_before(
     Ok(stream.read(chunk)?)
 }
 
-fn find_header_end(buffer: &[u8]) -> Option<usize> {
-    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+/// Position of the first `CRLF CRLF`, searching from `from - 3` onward.
+fn find_header_end(buffer: &[u8], from: usize) -> Option<usize> {
+    let start = from.saturating_sub(3);
+    buffer
+        .get(start..)?
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map(|position| start + position)
+}
+
+/// True when every `CR` in `head` is followed by `LF` and every `LF` is
+/// preceded by `CR`.
+fn crlf_only(head: &[u8]) -> bool {
+    head.iter().enumerate().all(|(index, byte)| match byte {
+        b'\r' => head.get(index + 1) == Some(&b'\n'),
+        b'\n' => index > 0 && head[index - 1] == b'\r',
+        _ => true,
+    })
+}
+
+/// True when a byte at or after `from` is an `LF` not preceded by `CR`, or a
+/// `CR` followed by anything but `LF`. A `CR` that ends the buffer is not yet
+/// decided.
+fn bare_line_ending(buffer: &[u8], from: usize) -> bool {
+    (from..buffer.len()).any(|index| match buffer[index] {
+        b'\n' => index == 0 || buffer[index - 1] != b'\r',
+        b'\r' => buffer.get(index + 1).is_some_and(|next| *next != b'\n'),
+        _ => false,
+    })
+}
+
+/// RFC 9110 `token`: one or more `tchar`.
+fn is_token(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte))
+}
+
+/// `method SP request-target SP HTTP-version`, with exactly one space
+/// between the three parts and a visible-ASCII target.
+fn parse_request_line(line: &str) -> Option<(&str, &str)> {
+    let mut parts = line.split(' ');
+    let (method, target, version) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some() || !is_token(method) {
+        return None;
+    }
+    if target.is_empty() || !target.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return None;
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return None;
+    }
+    Some((method, target))
 }
 
 /// An HTTP response.
@@ -365,6 +445,33 @@ where
     write_response(&mut stream, &response)
 }
 
+/// First wait after a resource-exhaustion `accept()` failure.
+const ACCEPT_BACKOFF_MIN: Duration = Duration::from_millis(10);
+/// Longest wait between `accept()` retries.
+const ACCEPT_BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// What the accept loop does after an `accept()` error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptAction {
+    /// Try again immediately (the failure concerned one connection).
+    Retry,
+    /// Nothing to accept yet.
+    Idle,
+    /// Back off, then try again.
+    Backoff,
+}
+
+/// Classify an `accept()` error. No error ends the loop: only `shutdown` does.
+fn accept_error_action(error: &io::Error) -> AcceptAction {
+    match error.kind() {
+        io::ErrorKind::WouldBlock => AcceptAction::Idle,
+        io::ErrorKind::Interrupted
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::ConnectionReset => AcceptAction::Retry,
+        _ => AcceptAction::Backoff,
+    }
+}
+
 /// Serve `listener` with a bounded worker pool until `shutdown` is set.
 ///
 /// The listener is switched to non-blocking mode so the shutdown flag is
@@ -400,22 +507,32 @@ pub fn serve<H>(
             }
         }));
     }
+    let mut backoff = ACCEPT_BACKOFF_MIN;
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => match sender.try_send(stream) {
-                Ok(()) => {}
-                Err(TrySendError::Full(mut stream)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-                    let _ = write_response(&mut stream, &HttpResponse::text(503, "busy"));
+            Ok((stream, _)) => {
+                backoff = ACCEPT_BACKOFF_MIN;
+                match sender.try_send(stream) {
+                    Ok(()) => {}
+                    Err(TrySendError::Full(mut stream)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
+                        let _ = write_response(&mut stream, &HttpResponse::text(503, "busy"));
+                    }
+                    Err(TrySendError::Disconnected(_)) => break,
                 }
-                Err(TrySendError::Disconnected(_)) => break,
-            },
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(10));
             }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => break,
+            Err(error) => match accept_error_action(&error) {
+                AcceptAction::Retry => {}
+                AcceptAction::Idle => thread::sleep(Duration::from_millis(10)),
+                AcceptAction::Backoff => {
+                    // EMFILE, ENFILE, ENOBUFS, ENOMEM and the like: the
+                    // condition clears when connections close, so wait and
+                    // try again rather than taking the RPC server down.
+                    thread::sleep(backoff);
+                    backoff = (backoff * 2).min(ACCEPT_BACKOFF_MAX);
+                }
+            },
         }
     }
     drop(sender);
@@ -554,6 +671,142 @@ mod tests {
         assert!(repeated.starts_with("HTTP/1.1 200"), "{repeated}");
         shutdown.store(true, Ordering::Relaxed);
         handle.join().unwrap();
+    }
+
+    /// `ZEPH-RS-17`: bare `LF` or `CR` framing, malformed request lines,
+    /// colon-less header lines, folded lines, and whitespace in or before a
+    /// header name are all rejected with `400`.
+    #[test]
+    fn zeph_rs_17_bare_lf_and_loose_framing_are_rejected() {
+        assert!(crlf_only(b"GET / HTTP/1.1\r\nA: b"));
+        assert!(!crlf_only(b"GET / HTTP/1.1\nA: b"));
+        assert!(!crlf_only(b"GET / HTTP/1.1\r\nA: b\rC: d"));
+        assert!(!bare_line_ending(b"GET /\r\nA\r", 0));
+        assert!(bare_line_ending(b"GET /\nA", 0));
+        assert!(bare_line_ending(b"GET /\r\rA", 3));
+        assert!(!bare_line_ending(b"GET /\nA", 7));
+        assert_eq!(
+            parse_request_line("POST /json_rpc HTTP/1.1"),
+            Some(("POST", "/json_rpc"))
+        );
+        for bad in [
+            "POST  /json_rpc HTTP/1.1",
+            "POST /json_rpc HTTP/1.1 extra",
+            "POST /json_rpc",
+            "POST /json_rpc HTTP/2.0",
+            "POST /json\u{7f}rpc HTTP/1.1",
+            "PO ST /json_rpc HTTP/1.1",
+        ] {
+            assert_eq!(parse_request_line(bad), None, "{bad:?}");
+        }
+        assert!(is_token("Content-Length"));
+        assert!(!is_token("Content-Length "));
+        assert!(!is_token(" Host"));
+        assert!(!is_token(""));
+
+        let config = ServerConfig {
+            workers: 1,
+            queue: 2,
+            limits: Limits {
+                max_header_bytes: 1024,
+                max_body_bytes: 64,
+                request_deadline: Duration::from_millis(500),
+                write_timeout: Duration::from_secs(1),
+            },
+        };
+        let (address, shutdown, handle) = spawn_server(config);
+        for request in [
+            &b"POST /json_rpc HTTP/1.1\nContent-Length: 2\n\n{}"[..],
+            b"POST /json_rpc HTTP/1.1\r\nContent-Length: 2\nX: y\r\n\r\n{}",
+            b"POST /json_rpc HTTP/1.1\r\nContent-Length : 2\r\n\r\n{}",
+            b"POST /json_rpc HTTP/1.1\r\nX: a\r\n folded\r\n\r\n",
+            b"POST /json_rpc HTTP/1.1\r\nno colon here\r\n\r\n",
+            b"POST /json_rpc HTTP/1.1 junk\r\n\r\n",
+        ] {
+            let answer = exchange(address, request);
+            assert!(answer.starts_with("HTTP/1.1 400"), "{answer:?}");
+        }
+        let ok = exchange(
+            address,
+            b"POST /json_rpc?a=1 HTTP/1.1\r\nContent-Length:2\r\n\r\n{}",
+        );
+        assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+        assert!(ok.ends_with("/json_rpc:2"), "{ok}");
+        // Bare newlines inside the body are not framing.
+        let body = exchange(
+            address,
+            b"POST /json_rpc HTTP/1.1\r\nContent-Length: 5\r\n\r\n{\n}\n\n",
+        );
+        assert!(body.starts_with("HTTP/1.1 200"), "{body}");
+        assert!(body.ends_with("/json_rpc:5"), "{body}");
+        shutdown.store(true, Ordering::Relaxed);
+        handle.join().unwrap();
+    }
+
+    /// The full target, query string included, is kept for Digest `uri`.
+    #[test]
+    fn request_target_keeps_the_query_string() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(address).unwrap();
+            stream
+                .write_all(b"GET /json_rpc?x=1&y=2 HTTP/1.1\r\nHost: a\r\n\r\n")
+                .unwrap();
+        });
+        let (mut stream, _) = listener.accept().unwrap();
+        let request = HttpRequest::read_with_limits(&mut stream, &Limits::default()).unwrap();
+        client.join().unwrap();
+        assert_eq!(request.path, "/json_rpc");
+        assert_eq!(request.target, "/json_rpc?x=1&y=2");
+    }
+
+    /// `ZEPH-RS-17`: the header terminator search only covers new bytes, and
+    /// still finds a terminator split across reads.
+    #[test]
+    fn header_terminator_search_is_incremental() {
+        let buffer = b"GET / HTTP/1.1\r\nA: b\r\n\r\n";
+        let full = find_header_end(buffer, 0).unwrap();
+        for from in 0..=buffer.len() {
+            assert_eq!(
+                find_header_end(buffer, from.min(full + 3)),
+                Some(full),
+                "from {from}"
+            );
+        }
+        assert_eq!(find_header_end(b"abc", 10), None);
+    }
+
+    /// `ZR-22`: resource exhaustion and aborted connections never stop the
+    /// accept loop; only the shutdown flag does.
+    #[test]
+    fn zr_22_accept_errors_are_retried() {
+        use io::ErrorKind;
+        assert_eq!(
+            accept_error_action(&io::Error::from(ErrorKind::WouldBlock)),
+            AcceptAction::Idle
+        );
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+        ] {
+            assert_eq!(
+                accept_error_action(&io::Error::from(kind)),
+                AcceptAction::Retry
+            );
+        }
+        // EMFILE (24), ENFILE (23), ENOBUFS (105), ENOMEM (12) on Linux.
+        for code in [24, 23, 105, 12] {
+            assert_eq!(
+                accept_error_action(&io::Error::from_raw_os_error(code)),
+                AcceptAction::Backoff
+            );
+        }
+        assert_eq!(
+            accept_error_action(&io::Error::from(ErrorKind::OutOfMemory)),
+            AcceptAction::Backoff
+        );
     }
 
     #[test]

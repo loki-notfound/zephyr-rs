@@ -18,10 +18,13 @@ pub struct ScannableOutput {
     pub key: PublicKey,
     /// View tag carried by the output.
     pub view_tag: ViewTag,
-    /// Plaintext amount for non-RingCT outputs.
+    /// Plaintext amount. Only trusted for miner transaction outputs.
     pub amount: u64,
     /// RingCT v2 encrypted amount, when present.
     pub rct_amount: Option<[u8; 8]>,
+    /// The output's Pedersen commitment `outPk[index]`. A RingCT amount is
+    /// credited only when `mask * G + amount * H` equals this commitment.
+    pub out_pk: Option<PublicKey>,
 }
 
 /// A transaction candidate presented to the scanner.
@@ -45,9 +48,22 @@ impl ScannableTransaction {
     /// Extract the public key, tagged outputs, and RingCT v2 amounts from a
     /// primitive transaction. Legacy script targets are ignored, matching the
     /// scanner's Zephyr tagged-key-only ownership model.
+    ///
+    /// Plaintext amounts are only carried for the miner transaction, which is
+    /// the only place `wallet2` reads `vout[i].amount`. Any other transaction
+    /// must be RingCT v2: a non-coinbase transaction with `RCTTypeNull` (or
+    /// version 1) is rejected instead of trusting its cleartext amounts.
+    ///
+    /// Outputs whose asset tag is not a current asset are skipped rather than
+    /// failing the whole transaction, so one odd output cannot hide the rest.
     pub fn from_transaction(tx: &Transaction) -> Result<Self, WalletError> {
         let (tx_public_key, additional_tx_public_keys) = transaction_public_keys(&tx.prefix.extra)?;
-        let encrypted = rct_v2_amounts(tx)?;
+        let coinbase = tx.is_coinbase();
+        let encrypted = if coinbase {
+            vec![None; tx.prefix.vout.len()]
+        } else {
+            rct_v2_amounts(tx)?
+        };
         let mut outputs = Vec::with_capacity(tx.prefix.vout.len());
         for (index, output) in tx.prefix.vout.iter().enumerate() {
             let TxOutTarget::TaggedKey {
@@ -58,14 +74,20 @@ impl ScannableTransaction {
             else {
                 continue;
             };
-            let asset = decode_asset(asset_type).ok_or(WalletError::UnknownAsset)?;
+            let Some(asset) = decode_asset(asset_type) else {
+                continue;
+            };
+            let (rct_amount, out_pk) = encrypted[index].map_or((None, None), |(amount, out_pk)| {
+                (Some(amount), Some(PublicKey(out_pk)))
+            });
             outputs.push(ScannableOutput {
                 asset,
                 index: index as u64,
                 key: PublicKey(*key),
                 view_tag: ViewTag(*view_tag),
-                amount: output.amount,
-                rct_amount: encrypted[index],
+                amount: if coinbase { output.amount } else { 0 },
+                rct_amount,
+                out_pk,
             });
         }
         Ok(Self {
@@ -73,7 +95,7 @@ impl ScannableTransaction {
             tx_public_key,
             additional_tx_public_keys,
             outputs,
-            coinbase: tx.is_coinbase(),
+            coinbase,
             unlock_time: tx.prefix.unlock_time,
         })
     }
@@ -136,34 +158,70 @@ impl OwnedOutput {
     }
 }
 
+/// `TX_EXTRA_PADDING_MAX_COUNT`.
+const TX_EXTRA_PADDING_MAX_COUNT: usize = 255;
+/// `TX_EXTRA_TAG_PADDING`.
+const TX_EXTRA_TAG_PADDING: u8 = 0x00;
+/// `TX_EXTRA_TAG_PUBKEY`.
+const TX_EXTRA_TAG_PUBKEY: u8 = 0x01;
+/// `TX_EXTRA_NONCE`.
+const TX_EXTRA_NONCE: u8 = 0x02;
+/// `TX_EXTRA_MERGE_MINING_TAG`.
+const TX_EXTRA_MERGE_MINING_TAG: u8 = 0x03;
+/// `TX_EXTRA_TAG_ADDITIONAL_PUBKEYS`.
+const TX_EXTRA_TAG_ADDITIONAL_PUBKEYS: u8 = 0x04;
+/// `TX_EXTRA_MYSTERIOUS_MINERGATE_TAG`.
+const TX_EXTRA_MYSTERIOUS_MINERGATE_TAG: u8 = 0xde;
+
 /// Find the primary and additional transaction public keys in an extra field.
+///
+/// This follows `parse_tx_extra` as `wallet2` uses it: fields are read in
+/// order and parsing stops at the first field that cannot be decoded (an
+/// unknown tag, a truncated field, trailing garbage). Everything parsed up
+/// to that point is kept ("extra may only be partially parsed, it's OK if
+/// tx_extra_fields contains public key"). Only a missing public key is an
+/// error, which callers treat as "this transaction pays us nothing".
 fn transaction_public_keys(extra: &[u8]) -> Result<(PublicKey, Vec<PublicKey>), WalletError> {
     let mut reader = Reader::new(extra);
     let mut primary = None;
     let mut additional = Vec::new();
     while reader.remaining() > 0 {
-        match reader.read_u8()? {
-            0x00 => {}
-            0x01 => {
-                let key = PublicKey(reader.read_array::<32>()?);
-                if primary.is_none() {
-                    primary = Some(key);
+        let parsed: Result<(), zephyr_primitives::CodecError> = (|| {
+            match reader.read_u8()? {
+                // tx_extra_padding: zero bytes up to the end of extra, at
+                // most TX_EXTRA_PADDING_MAX_COUNT including the tag.
+                TX_EXTRA_TAG_PADDING => {
+                    let rest = reader.read_bytes(reader.remaining())?;
+                    if rest.len() >= TX_EXTRA_PADDING_MAX_COUNT || rest.iter().any(|b| *b != 0) {
+                        return Err(zephyr_primitives::CodecError::LengthOverflow);
+                    }
                 }
-            }
-            0x02 | 0xde => {
-                reader.read_var_bytes()?;
-            }
-            0x03 => {
-                reader.read_varint()?;
-                reader.read_array::<32>()?;
-            }
-            0x04 => {
-                let count = reader.read_varint()?;
-                for _ in 0..count {
-                    additional.push(PublicKey(reader.read_array::<32>()?));
+                TX_EXTRA_TAG_PUBKEY => {
+                    let key = PublicKey(reader.read_array::<32>()?);
+                    if primary.is_none() {
+                        primary = Some(key);
+                    }
                 }
+                // Nonce and minergate fields are length-prefixed strings.
+                // tx_extra_merge_mining_tag is serialized as a string too: a
+                // varint length followed by `varint depth || merkle_root`.
+                TX_EXTRA_NONCE | TX_EXTRA_MYSTERIOUS_MINERGATE_TAG | TX_EXTRA_MERGE_MINING_TAG => {
+                    reader.read_var_bytes()?;
+                }
+                TX_EXTRA_TAG_ADDITIONAL_PUBKEYS => {
+                    let count = reader.read_varint()?;
+                    let mut keys = Vec::new();
+                    for _ in 0..count {
+                        keys.push(PublicKey(reader.read_array::<32>()?));
+                    }
+                    additional = keys;
+                }
+                _ => return Err(zephyr_primitives::CodecError::LengthOverflow),
             }
-            _ => return Err(WalletError::InvalidTxExtra),
+            Ok(())
+        })();
+        if parsed.is_err() {
+            break;
         }
     }
     primary
@@ -171,13 +229,17 @@ fn transaction_public_keys(extra: &[u8]) -> Result<(PublicKey, Vec<PublicKey>), 
         .ok_or(WalletError::MissingTxPublicKey)
 }
 
-/// Extract RingCT v2 encrypted amounts. Non-RingCT transactions return `None`
-/// for every output, and unsupported legacy RingCT types are rejected rather
-/// than being decrypted with the wrong algorithm.
-fn rct_v2_amounts(tx: &Transaction) -> Result<Vec<Option<[u8; 8]>>, WalletError> {
+/// Extract RingCT v2 encrypted amounts and their `outPk` commitments for a
+/// non-coinbase transaction. A version 1 or `RCTTypeNull` transaction has no
+/// amounts the wallet may trust, and unsupported legacy RingCT types are
+/// rejected rather than being decrypted with the wrong algorithm.
+/// One output's encrypted amount and `outPk` commitment.
+type RctAmount = ([u8; 8], [u8; 32]);
+
+fn rct_v2_amounts(tx: &Transaction) -> Result<Vec<Option<RctAmount>>, WalletError> {
     let count = tx.prefix.vout.len();
     if tx.prefix.version == 1 || tx.rct_base.first() == Some(&rct_type::NULL) {
-        return Ok(vec![None; count]);
+        return Err(WalletError::InvalidRct);
     }
     let kind = tx
         .rct_base
@@ -193,12 +255,13 @@ fn rct_v2_amounts(tx: &Transaction) -> Result<Vec<Option<[u8; 8]>>, WalletError>
 
     let mut reader = Reader::new(&tx.rct_base[1..]);
     reader.read_varint()?;
-    let mut amounts = Vec::with_capacity(count);
+    let mut amounts = Vec::with_capacity(zephyr_primitives::types::prealloc(count));
     for _ in 0..count {
-        amounts.push(Some(reader.read_array::<8>()?));
+        amounts.push(reader.read_array::<8>()?);
     }
-    for _ in 0..count {
-        reader.read_array::<32>()?;
+    let mut out = Vec::with_capacity(amounts.len());
+    for amount in amounts {
+        out.push(Some((amount, reader.read_array::<32>()?)));
     }
-    Ok(amounts)
+    Ok(out)
 }

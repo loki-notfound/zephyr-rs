@@ -421,6 +421,13 @@ impl RctSigPrunable {
         if proof_count > outputs || proof_count > r.remaining() {
             return Err(CodecError::LengthOverflow);
         }
+        // The wire serializer admits `1..=outputs` proofs, but
+        // `expand_transaction_1` (run by `parse_and_validate_tx_from_blob`)
+        // rejects anything but exactly one aggregate proof: "bad
+        // bulletproofs_plus size". A typed decode is that full parse.
+        if proof_count != 1 {
+            return Err(CodecError::LengthOverflow);
+        }
         let mut bulletproofs_plus = Vec::with_capacity(proof_count);
         let mut proof_capacity = 0_usize;
         for _ in 0..proof_count {

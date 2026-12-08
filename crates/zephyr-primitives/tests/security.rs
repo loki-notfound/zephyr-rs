@@ -118,3 +118,28 @@ fn oversized_container_counts_are_rejected_before_allocation() {
     writer.write_varint(u64::MAX);
     assert!(Block::from_bytes(&writer.into_bytes()).is_err());
 }
+
+/// `ZEPH-RS-16` / `ZR-11`: an element count that fits the remaining input is
+/// still not trusted for pre-allocation. A transaction claiming ten million
+/// inputs (each worth about 112 bytes in memory, from one wire byte) must
+/// fail on the first bad input with at most `MAX_PREALLOC` elements reserved,
+/// rather than requesting over a gigabyte up front.
+#[test]
+fn zeph_rs_16_untrusted_counts_cap_preallocation() {
+    use zephyr_primitives::types::{prealloc, MAX_PREALLOC};
+    assert_eq!(prealloc(0), 0);
+    assert_eq!(prealloc(17), 17);
+    assert_eq!(prealloc(MAX_PREALLOC), MAX_PREALLOC);
+    assert_eq!(prealloc(usize::MAX), MAX_PREALLOC);
+
+    let count = 10_000_000_usize;
+    let mut writer = Writer::new();
+    writer.write_varint(2); // version
+    writer.write_varint(0); // unlock_time
+    writer.write_varint(count as u64); // vin count
+    let mut blob = writer.into_bytes();
+    // Enough bytes for read_count to accept the count; 0x00 is not a valid
+    // input variant tag, so decoding stops at the first element.
+    blob.resize(blob.len() + count, 0);
+    assert!(Transaction::from_bytes(&blob).is_err());
+}

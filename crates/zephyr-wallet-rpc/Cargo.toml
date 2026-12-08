@@ -14,6 +14,7 @@ cuprate-epee-encoding.workspace = true
 rand_core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+signal-hook.workspace = true
 thiserror.workspace = true
 zephyr-crypto.workspace = true
 zephyr-djed.workspace = true
@@ -21,6 +22,7 @@ zephyr-http.workspace = true
 zephyr-oracle.workspace = true
 zephyr-primitives.workspace = true
 zephyr-wallet.workspace = true
+zeroize.workspace = true
 
 [lints]
 workspace = true

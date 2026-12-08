@@ -31,6 +31,9 @@ use crate::clsag::{self, ClsagSignature, ClsagSigningInput};
 use crate::pedersen::H;
 use crate::{KeyImage, PublicKey, SecretKey};
 
+/// `BULLETPROOF_PLUS_MAX_OUTPUTS`: outputs one aggregate proof can cover.
+pub const BULLETPROOF_PLUS_MAX_OUTPUTS: usize = 16;
+
 /// RingCT verification or construction failure.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum RctError {
@@ -202,6 +205,17 @@ pub fn verify_semantics(tx: &Transaction, rct: &RctSig, rate: Option<u64>) -> Re
     if rct.base.out_pk.len() != outputs || rct.base.ecdh_info.len() != outputs {
         return Err(RctError::Shape("outPk or ecdhInfo size mismatch"));
     }
+    // expand_transaction_1: exactly one aggregate Bulletproof+ ("bad
+    // bulletproofs_plus size"), which also bounds the outputs at
+    // BULLETPROOF_PLUS_MAX_OUTPUTS. The C++ verifier skips an empty proof
+    // list only because parsing already rejected it; an in-memory `RctSig`
+    // gets no such guarantee here, so the count is enforced directly.
+    if bulletproofs_plus.len() != 1 {
+        return Err(RctError::Shape("bulletproofs_plus size is not 1"));
+    }
+    if outputs == 0 || outputs > BULLETPROOF_PLUS_MAX_OUTPUTS {
+        return Err(RctError::Shape("output count outside 1..=16"));
+    }
 
     let (source, destination) = tx_asset_types(tx)?;
     let flow = tx_asset_flow(&source, &destination)?;
@@ -270,20 +284,10 @@ pub fn verify_semantics(tx: &Transaction, rct: &RctSig, rate: Option<u64>) -> Re
     }
 
     let commitments: Vec<PublicKey> = rct.base.out_pk.iter().map(|key| PublicKey(*key)).collect();
-    if !bulletproofs_plus.is_empty() {
-        let mut offset = 0;
-        for proof in bulletproofs_plus {
-            let typed = typed_proof(proof)?;
-            let capacity = proof.validate().map_err(|_| RctError::RangeProof)?;
-            let end = (offset + capacity).min(commitments.len());
-            if offset >= end || !typed.verify(&commitments[offset..end]) {
-                return Err(RctError::RangeProof);
-            }
-            offset = end;
-        }
-        if offset != commitments.len() {
-            return Err(RctError::RangeProof);
-        }
+    let proof = &bulletproofs_plus[0];
+    let capacity = proof.validate().map_err(|_| RctError::RangeProof)?;
+    if capacity < commitments.len() || !typed_proof(proof)?.verify(&commitments) {
+        return Err(RctError::RangeProof);
     }
     Ok(())
 }

@@ -1,13 +1,13 @@
 //! Per-asset UTXO balances, transfer history, and deterministic reorg rollback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use zephyr_crypto::{Hash, KeyImage};
 use zephyr_primitives::types::{Block, Transaction, TxIn};
 use zephyr_primitives::Asset;
 
-use crate::history::TransferRecord;
+use crate::history::{TransferKind, TransferRecord};
 use crate::scanner::WalletScanner;
 use crate::transaction::{OwnedOutput, ScannableTransaction};
 use crate::WalletError;
@@ -73,10 +73,43 @@ impl Balances {
 pub(crate) struct TrackedOutput {
     pub(crate) output: OwnedOutput,
     pub(crate) spent_height: Option<u64>,
+    /// This wallet's own submitted transaction that spent the output, set
+    /// when a pending spend confirms. A reorg that unconfirms it moves the
+    /// spend back to pending instead of re-exposing the output.
+    #[serde(default)]
+    pub(crate) spent_by: Option<Hash>,
+}
+
+/// A spend this wallet submitted that is not confirmed on chain yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSpend {
+    /// Transaction that spends the key image.
+    pub txid: Hash,
+    /// Wallet height when the spend became pending (submission or reorg).
+    pub since_height: u64,
+}
+
+/// Blocks a pending spend may stay unconfirmed before the wallet asks the
+/// daemon whether the transaction still exists. Ten blocks is also the
+/// `PRICING_RECORD_VALID_BLOCKS` window after which a conversion can never be
+/// mined.
+pub const PENDING_SPEND_EXPIRY_BLOCKS: u64 = 10;
+
+/// What [`BalanceTracker::insert`] did with an output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InsertOutcome {
+    /// A new output was recorded.
+    Added,
+    /// A smaller unspent output with the same one-time key was replaced.
+    Replaced,
+    /// The output was already known, or a duplicate one-time key that is
+    /// spent or at least as large is already held (the "burning bug").
+    Ignored,
 }
 
 /// A height indexed multi-asset UTXO ledger. Outputs are deduplicated by
-/// transaction id and output index, and key images have constant-time lookup.
+/// transaction id and output index and by one-time public key, and key
+/// images have constant-time lookup.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BalanceTracker {
     #[serde(with = "map_as_pairs")]
@@ -87,6 +120,10 @@ pub struct BalanceTracker {
     pub(crate) transfers: Vec<TransferRecord>,
     #[serde(with = "map_as_pairs")]
     pub(crate) tx_keys: HashMap<Hash, Vec<zephyr_crypto::SecretKey>>,
+    /// Submitted but unconfirmed spends, kept apart from chain state so a
+    /// reorg can never re-expose them and so they can expire.
+    #[serde(default, with = "map_as_pairs")]
+    pub(crate) pending_spends: HashMap<KeyImage, PendingSpend>,
 }
 
 /// JSON object keys must be strings; these maps have composite keys, so they
@@ -130,15 +167,48 @@ impl BalanceTracker {
         self.tip_height
     }
 
-    /// Record an owned output, ignoring exact rescans of the same output.
-    pub fn insert(&mut self, output: OwnedOutput) {
+    /// Record an owned output.
+    ///
+    /// Exact rescans of the same `(tx_hash, output_index)` are ignored. A
+    /// second output with an already known one-time public key is handled
+    /// like `wallet2`'s `m_pub_keys` check: if the known output is spent or
+    /// holds at least as much, the new one is ignored (both share one key
+    /// image, so only one can ever be spent); otherwise the larger new output
+    /// replaces the smaller one. An output whose key image was already seen
+    /// spent on chain is recorded as spent.
+    pub fn insert(&mut self, output: OwnedOutput) -> InsertOutcome {
         self.tip_height = self.tip_height.max(output.height);
-        self.outputs
-            .entry((output.tx_hash, output.output_index))
-            .or_insert(TrackedOutput {
+        let id = (output.tx_hash, output.output_index);
+        if self.outputs.contains_key(&id) {
+            return InsertOutcome::Ignored;
+        }
+        let duplicate = self
+            .outputs
+            .iter()
+            .find(|(_, tracked)| tracked.output.public_key == output.public_key)
+            .map(|(key, tracked)| (*key, tracked.spent_height.is_some(), tracked.output.amount));
+        let outcome = match duplicate {
+            Some((_, spent, amount)) if spent || amount >= output.amount => {
+                return InsertOutcome::Ignored;
+            }
+            Some((key, _, _)) => {
+                self.outputs.remove(&key);
+                InsertOutcome::Replaced
+            }
+            None => InsertOutcome::Added,
+        };
+        let spent_height = output
+            .key_image
+            .and_then(|image| self.spent_key_images.get(&image).copied());
+        self.outputs.insert(
+            id,
+            TrackedOutput {
                 output,
-                spent_height: None,
-            });
+                spent_height,
+                spent_by: None,
+            },
+        );
+        outcome
     }
 
     /// Record a key image spent at `height`, marking the matching owned output
@@ -158,14 +228,97 @@ impl BalanceTracker {
 
     /// Record (or move) a spend of `key_image` to the confirmation `height`,
     /// replacing any earlier pending height.
+    ///
+    /// A matching pending spend (one this wallet submitted) is cleared and
+    /// remembered, so a reorg that unconfirms it puts it back to pending.
     pub fn confirm_spent_key_image(&mut self, key_image: KeyImage, height: u64) {
+        let ours = self
+            .pending_spends
+            .remove(&key_image)
+            .map(|pending| pending.txid);
         self.spent_key_images.insert(key_image, height);
         for tracked in self.outputs.values_mut() {
             if tracked.output.key_image == Some(key_image) {
                 tracked.spent_height = Some(height);
+                tracked.spent_by = ours;
             }
         }
         self.tip_height = self.tip_height.max(height);
+    }
+
+    /// Mark `key_image` as spent by the submitted, unconfirmed `txid`. The
+    /// output stops counting toward balances and input selection until the
+    /// spend confirms or expires.
+    pub fn record_pending_spend(&mut self, key_image: KeyImage, txid: Hash, since_height: u64) {
+        if self.spent_key_images.contains_key(&key_image) {
+            return;
+        }
+        self.pending_spends
+            .insert(key_image, PendingSpend { txid, since_height });
+    }
+
+    /// Submitted spends that are not confirmed yet.
+    pub fn pending_spends(&self) -> impl Iterator<Item = (&KeyImage, &PendingSpend)> {
+        self.pending_spends.iter()
+    }
+
+    /// Transactions with a pending spend unconfirmed for at least
+    /// [`PENDING_SPEND_EXPIRY_BLOCKS`] at `blockchain_height`.
+    #[must_use]
+    pub fn stale_pending_txids(&self, blockchain_height: u64) -> Vec<Hash> {
+        let mut txids: Vec<Hash> = self
+            .pending_spends
+            .values()
+            .filter(|pending| {
+                pending
+                    .since_height
+                    .saturating_add(PENDING_SPEND_EXPIRY_BLOCKS)
+                    <= blockchain_height
+            })
+            .map(|pending| pending.txid)
+            .collect();
+        txids.sort_by_key(|txid| txid.0);
+        txids.dedup();
+        txids
+    }
+
+    /// Give up on a submitted transaction that never confirmed: release its
+    /// key images and turn its pending history entries into `Failed`.
+    /// Returns the number of released key images.
+    pub fn fail_pending_transaction(&mut self, txid: &Hash) -> usize {
+        let before = self.pending_spends.len();
+        self.pending_spends
+            .retain(|_, pending| pending.txid != *txid);
+        for transfer in &mut self.transfers {
+            if transfer.txid == *txid && transfer.kind == TransferKind::Pending {
+                transfer.kind = TransferKind::Failed;
+            }
+        }
+        before - self.pending_spends.len()
+    }
+
+    /// True when the output is spent on chain or by a pending transaction.
+    #[must_use]
+    pub fn is_spent(&self, output: &OwnedOutput) -> bool {
+        self.outputs
+            .get(&(output.tx_hash, output.output_index))
+            .is_some_and(|tracked| tracked.spent_height.is_some())
+            || output
+                .key_image
+                .is_some_and(|image| self.pending_spends.contains_key(&image))
+    }
+
+    /// Unspent outputs, excluding outputs held by pending spends.
+    pub fn unspent_outputs(&self) -> impl Iterator<Item = &OwnedOutput> {
+        self.outputs
+            .values()
+            .filter(|tracked| tracked.spent_height.is_none())
+            .map(|tracked| &tracked.output)
+            .filter(|output| {
+                !output
+                    .key_image
+                    .is_some_and(|image| self.pending_spends.contains_key(&image))
+            })
     }
 
     /// Scan a block's miner transaction and supplied transaction bodies, add
@@ -180,18 +333,28 @@ impl BalanceTracker {
     ) -> Result<usize, WalletError> {
         let mut discovered = 0;
         for tx in std::iter::once(&block.miner_tx).chain(transactions.iter()) {
-            let candidate = ScannableTransaction::from_transaction(tx)?;
-            for output in scanner.scan_transaction(&candidate, height)? {
-                let is_new = !self
-                    .outputs
-                    .contains_key(&(output.tx_hash, output.output_index));
-                self.insert(output);
-                discovered += usize::from(is_new);
-            }
-            for input in &tx.prefix.vin {
-                if let TxIn::Key { k_image, .. } = input {
-                    self.record_spent_key_image(KeyImage(*k_image), height);
+            // A transaction spending one key image twice is invalid; a daemon
+            // serving one is ignored rather than trusted for either spend.
+            let Some(key_images) = transaction_key_images(tx) else {
+                continue;
+            };
+            // Per-transaction parse or derivation problems mean "nothing
+            // owned here", never a halted refresh.
+            if let Ok(candidate) = ScannableTransaction::from_transaction(tx) {
+                for output in scanner
+                    .scan_transaction(&candidate, height)
+                    .unwrap_or_default()
+                {
+                    if self.insert(output) != InsertOutcome::Ignored {
+                        discovered += 1;
+                    }
                 }
+            }
+            for image in key_images {
+                if self.spent_key_images.contains_key(&image) {
+                    continue;
+                }
+                self.confirm_spent_key_image(image, height);
             }
         }
         self.tip_height = self.tip_height.max(height);
@@ -210,18 +373,49 @@ impl BalanceTracker {
         let before = self.outputs.len();
         self.outputs
             .retain(|_, tracked| tracked.output.height <= new_height);
+        let mut unconfirmed = Vec::new();
         for tracked in &mut self.outputs.values_mut() {
             if tracked
                 .spent_height
                 .is_some_and(|height| height > new_height)
             {
                 tracked.spent_height = None;
+                // `detach_blockchain` marks the output unspent. When the
+                // spend was our own submission it is back in the pool (or
+                // will expire), so the output stays locked as pending.
+                if let (Some(txid), Some(image)) =
+                    (tracked.spent_by.take(), tracked.output.key_image)
+                {
+                    unconfirmed.push((image, txid));
+                }
             }
+        }
+        let reverted: HashSet<Hash> = unconfirmed.iter().map(|(_, txid)| *txid).collect();
+        for (image, txid) in unconfirmed {
+            self.pending_spends.insert(
+                image,
+                PendingSpend {
+                    txid,
+                    since_height: new_height,
+                },
+            );
         }
         self.spent_key_images
             .retain(|_, height| *height <= new_height);
-        self.transfers
-            .retain(|transfer| transfer.height == 0 || transfer.height <= new_height);
+        // Outgoing records of our own unconfirmed spends keep their
+        // destinations and become pending again; everything else above the
+        // new tip is forgotten, as `m_confirmed_txs` entries are erased.
+        self.transfers.retain(|transfer| {
+            transfer.height == 0
+                || transfer.height <= new_height
+                || (transfer.kind == TransferKind::Out && reverted.contains(&transfer.txid))
+        });
+        for transfer in &mut self.transfers {
+            if reverted.contains(&transfer.txid) && transfer.kind == TransferKind::Out {
+                transfer.kind = TransferKind::Pending;
+                transfer.height = 0;
+            }
+        }
         self.tip_height = new_height;
         Ok(before - self.outputs.len())
     }
@@ -248,11 +442,7 @@ impl BalanceTracker {
     #[must_use]
     pub fn balances_at_with_time(&self, blockchain_height: u64, adjusted_time: u64) -> Balances {
         let mut balances = Balances::default();
-        for tracked in self.outputs.values() {
-            if tracked.spent_height.is_some() {
-                continue;
-            }
-            let output = &tracked.output;
+        for output in self.unspent_outputs() {
             let unlocked = is_transfer_unlocked(output, blockchain_height, adjusted_time);
             balances.add(
                 output.asset,
@@ -282,10 +472,7 @@ impl BalanceTracker {
         adjusted_time: u64,
     ) -> Vec<&OwnedOutput> {
         let mut outputs: Vec<_> = self
-            .outputs
-            .values()
-            .filter(|tracked| tracked.spent_height.is_none())
-            .map(|tracked| &tracked.output)
+            .unspent_outputs()
             .filter(|output| {
                 output.asset == asset
                     && is_transfer_unlocked(output, blockchain_height, adjusted_time)
@@ -305,13 +492,19 @@ impl BalanceTracker {
         self.spent_key_images.iter()
     }
 
-    /// Add or replace a transfer history record by transaction id and category.
+    /// Add or replace a transfer history record.
+    ///
+    /// Records are keyed by transaction id, category, asset, and subaddress:
+    /// one transaction paying two subaddresses (or two assets) of this wallet
+    /// keeps one entry per destination instead of the last overwriting the
+    /// rest. A rescan of the same transaction replaces its entries in place.
     pub fn record_transfer(&mut self, transfer: TransferRecord) {
-        if let Some(existing) = self
-            .transfers
-            .iter_mut()
-            .find(|existing| existing.txid == transfer.txid && existing.kind == transfer.kind)
-        {
+        if let Some(existing) = self.transfers.iter_mut().find(|existing| {
+            existing.txid == transfer.txid
+                && existing.kind == transfer.kind
+                && existing.asset == transfer.asset
+                && existing.subaddr_index == transfer.subaddr_index
+        }) {
             *existing = transfer;
         } else {
             self.transfers.push(transfer);
@@ -361,6 +554,24 @@ impl BalanceTracker {
     pub fn is_empty(&self) -> bool {
         self.outputs.is_empty()
     }
+}
+
+/// Key images spent by `tx`, or `None` when one key image appears twice (an
+/// invalid transaction no honest daemon serves).
+#[must_use]
+pub fn transaction_key_images(tx: &Transaction) -> Option<Vec<KeyImage>> {
+    let mut seen = HashSet::new();
+    let mut images = Vec::new();
+    for input in &tx.prefix.vin {
+        if let TxIn::Key { k_image, .. } = input {
+            let image = KeyImage(*k_image);
+            if !seen.insert(image) {
+                return None;
+            }
+            images.push(image);
+        }
+    }
+    Some(images)
 }
 
 /// `wallet2::is_transfer_unlocked`: `is_tx_spendtime_unlocked` on the

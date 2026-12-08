@@ -15,14 +15,14 @@ pub mod ringct;
 use curve25519_dalek::constants::ED25519_BASEPOINT_TABLE;
 use curve25519_dalek::edwards::{CompressedEdwardsY, EdwardsPoint};
 use curve25519_dalek::scalar::Scalar;
-use curve25519_dalek::traits::Identity;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha3::{Digest, Keccak256};
+use subtle::ConstantTimeEq;
 use thiserror::Error;
 use zephyr_primitives::codec::Writer;
 use zephyr_primitives::{Network, Reader};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// CryptoNote base58 alphabet.
 const ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -69,13 +69,28 @@ pub enum CryptoError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Hash(pub [u8; 32]);
 
-/// A 32 byte secret scalar. The bytes are zeroed when the value is dropped.
-#[derive(Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
+/// A 32 byte secret scalar. The bytes are zeroed when the value is dropped,
+/// and equality is evaluated in constant time.
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct SecretKey(pub [u8; 32]);
 
 impl core::fmt::Debug for SecretKey {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("SecretKey(<redacted>)")
+    }
+}
+
+impl PartialEq for SecretKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+
+impl Eq for SecretKey {}
+
+impl core::hash::Hash for SecretKey {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
     }
 }
 
@@ -87,9 +102,33 @@ pub struct PublicKey(pub [u8; 32]);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct KeyImage(pub [u8; 32]);
 
-/// A 32 byte transaction key derivation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+/// A 32 byte transaction key derivation, the ECDH shared secret `8 * r * A`.
+///
+/// Anyone holding a derivation can recognise and decrypt the output it was
+/// computed for, so it is treated like a secret: it is not `Copy`, it is
+/// zeroed when dropped, `Debug` redacts it, and equality is constant time.
+#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 pub struct KeyDerivation(pub [u8; 32]);
+
+impl core::fmt::Debug for KeyDerivation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("KeyDerivation(<redacted>)")
+    }
+}
+
+impl PartialEq for KeyDerivation {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+}
+
+impl Eq for KeyDerivation {}
+
+impl core::hash::Hash for KeyDerivation {
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
 
 /// A 1 byte output view tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -140,6 +179,20 @@ impl PublicKey {
             .decompress()
             .ok_or(CryptoError::InvalidPoint)
     }
+}
+
+/// `crypto::check_key`: true when `key` is a canonical encoding of a point on
+/// the curve.
+///
+/// Monero's `ge_frombytes_vartime` rejects a `y` coordinate that is not
+/// reduced modulo `p` and the negative zero `x`; Dalek's `decompress` accepts
+/// both. Re-compressing the decoded point and comparing it with the input
+/// reproduces the C++ rule exactly.
+#[must_use]
+pub fn check_key(key: &PublicKey) -> bool {
+    CompressedEdwardsY(key.0)
+        .decompress()
+        .is_some_and(|point| point.compress().to_bytes() == key.0)
 }
 
 impl Hash {
@@ -282,19 +335,19 @@ pub struct EcdhDecoded {
 /// `genAmountEncodingFactor`: `cn_fast_hash("amount" || shared_secret)`.
 #[must_use]
 pub fn amount_encoding_factor(shared_secret: &SecretKey) -> Hash {
-    let mut data = [0_u8; 38];
+    let mut data = Zeroizing::new([0_u8; 38]);
     data[..6].copy_from_slice(b"amount");
     data[6..].copy_from_slice(&shared_secret.0);
-    Hash(Keccak256::digest(data).into())
+    Hash(Keccak256::digest(data.as_slice()).into())
 }
 
 /// `genCommitmentMask`: `H_s("commitment_mask" || shared_secret)`.
 #[must_use]
 pub fn commitment_mask(shared_secret: &SecretKey) -> SecretKey {
-    let mut data = Vec::with_capacity(15 + 32);
-    data.extend_from_slice(b"commitment_mask");
-    data.extend_from_slice(&shared_secret.0);
-    hash_to_scalar(&data)
+    let mut data = Zeroizing::new([0_u8; 15 + 32]);
+    data[..15].copy_from_slice(b"commitment_mask");
+    data[15..].copy_from_slice(&shared_secret.0);
+    hash_to_scalar(data.as_slice())
 }
 
 /// Decode a RingCT v2 eight byte encrypted amount, matching `ecdhDecode` for
@@ -351,8 +404,8 @@ pub fn encrypt_payment_id(
 /// Generate a uniformly random, canonically reduced secret scalar.
 #[must_use]
 pub fn random_secret_key() -> SecretKey {
-    let mut wide = [0_u8; 64];
-    OsRng.fill_bytes(&mut wide);
+    let mut wide = Zeroizing::new([0_u8; 64]);
+    OsRng.fill_bytes(wide.as_mut_slice());
     SecretKey(Scalar::from_bytes_mod_order_wide(&wide).to_bytes())
 }
 
@@ -371,34 +424,41 @@ pub fn encode_ecdh_v2(amount: u64, shared_secret: &SecretKey) -> [u8; 8] {
 /// `device_default::get_subaddress_secret_key`.
 #[must_use]
 pub fn subaddress_secret_key(view_secret: &SecretKey, major: u32, minor: u32) -> SecretKey {
-    let mut data = Vec::with_capacity(8 + 32 + 8);
-    data.extend_from_slice(SUBADDRESS_KEY);
-    data.extend_from_slice(&view_secret.0);
-    data.extend_from_slice(&major.to_le_bytes());
-    data.extend_from_slice(&minor.to_le_bytes());
-    hash_to_scalar(&data)
+    // The view secret is hashed from a stack buffer that is wiped afterwards,
+    // so building thousands of lookahead subaddresses leaves no copies of it.
+    let mut data = Zeroizing::new([0_u8; 8 + 32 + 8]);
+    data[..8].copy_from_slice(SUBADDRESS_KEY);
+    data[8..40].copy_from_slice(&view_secret.0);
+    data[40..44].copy_from_slice(&major.to_le_bytes());
+    data[44..].copy_from_slice(&minor.to_le_bytes());
+    hash_to_scalar(data.as_slice())
 }
 
 /// Derive subaddress public keys `(D, C)`, matching
 /// `device_default::get_subaddress`.
-#[must_use]
+///
+/// Index `(0, 0)` is the primary address `(B, a * G)`, exactly like the C++
+/// `index.is_zero()` branch: no `SubAddr` tweak is applied. An invalid spend
+/// public key is an error; it is never replaced by the identity point (which
+/// would yield subaddresses spendable with the view key alone).
 pub fn subaddress_public_keys(
     spend_public: &PublicKey,
     view_secret: &SecretKey,
     major: u32,
     minor: u32,
-) -> (PublicKey, PublicKey) {
+) -> Result<(PublicKey, PublicKey), CryptoError> {
+    let spend_point = spend_public.to_point()?;
+    if (major, minor) == (0, 0) {
+        return Ok((*spend_public, public_key_from_secret(view_secret)));
+    }
     let m = subaddress_secret_key(view_secret, major, minor);
     let m_point = ED25519_BASEPOINT_TABLE * &m.to_scalar();
-    let spend_point = spend_public
-        .to_point()
-        .unwrap_or_else(|_| EdwardsPoint::identity());
     let d_point = spend_point + m_point;
     let c_point = view_secret.to_scalar() * d_point;
-    (
+    Ok((
         PublicKey(d_point.compress().to_bytes()),
         PublicKey(c_point.compress().to_bytes()),
-    )
+    ))
 }
 
 /// A decoded Zephyr address.
@@ -486,6 +546,10 @@ impl Address {
         reader
             .finish()
             .map_err(|_| CryptoError::InvalidAddressLength)?;
+        // get_account_address_from_str: both keys must pass check_key.
+        if !check_key(&spend) || !check_key(&view) {
+            return Err(CryptoError::InvalidPoint);
+        }
         Ok(Self {
             network,
             kind,

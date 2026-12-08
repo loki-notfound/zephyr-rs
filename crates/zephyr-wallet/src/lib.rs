@@ -16,8 +16,9 @@ pub mod tx_builder;
 
 pub use history::{TransferDestination, TransferKind, TransferRecord};
 pub use ledger::{
-    AssetBalance, BalanceTracker, Balances, COINBASE_UNLOCK_BLOCKS, CRYPTONOTE_MAX_BLOCK_NUMBER,
-    LOCKED_TX_ALLOWED_DELTA_BLOCKS, LOCKED_TX_ALLOWED_DELTA_SECONDS, NORMAL_UNLOCK_BLOCKS,
+    transaction_key_images, AssetBalance, BalanceTracker, Balances, InsertOutcome, PendingSpend,
+    COINBASE_UNLOCK_BLOCKS, CRYPTONOTE_MAX_BLOCK_NUMBER, LOCKED_TX_ALLOWED_DELTA_BLOCKS,
+    LOCKED_TX_ALLOWED_DELTA_SECONDS, NORMAL_UNLOCK_BLOCKS, PENDING_SPEND_EXPIRY_BLOCKS,
 };
 pub use proofs::check_tx_key;
 pub use scanner::{Subaddress, WalletScanner};

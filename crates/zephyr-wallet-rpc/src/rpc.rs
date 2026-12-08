@@ -38,6 +38,98 @@ pub struct RpcState {
     pub wallet: Mutex<Option<WalletService>>,
     /// Digest authentication, unless `--disable-rpc-login`.
     pub auth: Option<DigestAuth>,
+    /// Without authentication, only accept requests whose `Host` (and
+    /// `Origin`, when present) name a loopback address. Set when the server
+    /// is bound to loopback; it blocks DNS rebinding from a browser.
+    pub loopback_only: bool,
+}
+
+/// Methods `--restricted-rpc` denies with `WALLET_RPC_ERROR_CODE_DENIED`.
+///
+/// The C++ server denies `transfer`, `transfer_split`, `sweep_all`, `store`,
+/// `query_key`, `refresh`, `get_transfers`, and `get_transfer_by_txid` among
+/// the methods served here. `get_tx_key` (transaction secret export) and
+/// `create_address` (state change, and costly with a large `count`) are
+/// denied as well: a restricted endpoint is meant to be safe to expose.
+pub const RESTRICTED_METHODS: &[&str] = &[
+    "transfer",
+    "transfer_split",
+    "sweep_all",
+    "query_key",
+    "get_tx_key",
+    "create_address",
+    "store",
+    "refresh",
+    "get_transfers",
+    "get_transfer_by_txid",
+];
+
+/// True when `host` (a `Host` header value or an origin's authority) names
+/// a loopback address, with or without a port.
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim();
+    let name = if let Some(rest) = host.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((name, port))
+                if port.is_empty()
+                    || port
+                        .strip_prefix(':')
+                        .is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit())) =>
+            {
+                name
+            }
+            _ => return false,
+        }
+    } else {
+        match host.rsplit_once(':') {
+            Some((name, port)) if !name.contains(':') => {
+                if !port.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                name
+            }
+            Some(_) => return false,
+            None => host,
+        }
+    };
+    name.eq_ignore_ascii_case("localhost")
+        || name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Browser-request defenses for an unauthenticated server: a simple
+/// cross-origin `POST` (`text/plain`, form encodings) is refused because the
+/// body must be declared JSON, and a `Host` or `Origin` that is not loopback
+/// (DNS rebinding, a foreign page) is refused.
+fn csrf_rejection(state: &RpcState, request: &HttpRequest) -> Option<HttpResponse> {
+    let json = request.header("content-type").is_some_and(|value| {
+        value
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("application/json"))
+    });
+    if !json {
+        return Some(HttpResponse::text(
+            415,
+            "Content-Type must be application/json",
+        ));
+    }
+    if state.loopback_only {
+        if !request.header("host").is_some_and(is_loopback_host) {
+            return Some(HttpResponse::text(403, "Forbidden"));
+        }
+        if let Some(origin) = request.header("origin") {
+            let authority = origin
+                .split_once("://")
+                .map_or(origin, |(_, rest)| rest)
+                .trim_end_matches('/');
+            if !is_loopback_host(authority) {
+                return Some(HttpResponse::text(403, "Forbidden"));
+            }
+        }
+    }
+    None
 }
 
 /// Remove every empty array, recursively, as epee never emits them.
@@ -60,7 +152,7 @@ pub fn handle(state: &RpcState, request: &HttpRequest) -> HttpResponse {
     if let Some(auth) = &state.auth {
         match auth.verify(
             &request.method,
-            &request.path,
+            &request.target,
             request.header("authorization"),
         ) {
             AuthOutcome::Authorized => {}
@@ -78,6 +170,11 @@ pub fn handle(state: &RpcState, request: &HttpRequest) -> HttpResponse {
     }
     if request.method != "POST" {
         return HttpResponse::text(405, "Method Not Allowed");
+    }
+    if state.auth.is_none() {
+        if let Some(rejection) = csrf_rejection(state, request) {
+            return rejection;
+        }
     }
     HttpResponse::json(
         200,
@@ -155,6 +252,12 @@ pub fn dispatch(
     method: &str,
     value: &Value,
 ) -> Result<Value, ServiceError> {
+    if wallet.is_restricted() && RESTRICTED_METHODS.contains(&method) {
+        return Err(ServiceError::new(
+            codes::DENIED,
+            "Command unavailable in restricted mode.",
+        ));
+    }
     match method {
         "get_version" => Ok(json!({"version": WALLET_RPC_VERSION, "release": true})),
         "get_height" | "getheight" => Ok(json!({"height": wallet.height()})),
@@ -911,8 +1014,9 @@ fn check_tx_key(
             .get(start..start + 64)
             .and_then(|chunk| from_hex(chunk).ok())
             .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+            .and_then(|bytes| SecretKey::from_bytes(bytes).ok())
             .ok_or_else(|| ServiceError::new(codes::WRONG_KEY, "Tx key has invalid format"))?;
-        keys.push(SecretKey(bytes));
+        keys.push(bytes);
     }
     let address = Address::decode(&request.address)
         .ok()

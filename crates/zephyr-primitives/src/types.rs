@@ -111,7 +111,7 @@ impl TxOutToScript {
     /// Deserialize this target.
     pub fn read(r: &mut Reader) -> Result<Self, CodecError> {
         let count = read_count(r)?;
-        let mut keys = Vec::with_capacity(count);
+        let mut keys = Vec::with_capacity(prealloc(count));
         for _ in 0..count {
             keys.push(r.read_array::<32>()?);
         }
@@ -422,13 +422,13 @@ impl TransactionPrefix {
         let unlock_time = r.read_varint()?;
 
         let vin_count = read_count(r)?;
-        let mut vin = Vec::with_capacity(vin_count);
+        let mut vin = Vec::with_capacity(prealloc(vin_count));
         for _ in 0..vin_count {
             vin.push(TxIn::read(r)?);
         }
 
         let vout_count = read_count(r)?;
-        let mut vout = Vec::with_capacity(vout_count);
+        let mut vout = Vec::with_capacity(prealloc(vout_count));
         for _ in 0..vout_count {
             vout.push(TxOut::read(r)?);
         }
@@ -517,7 +517,7 @@ impl Transaction {
             let mut signatures = Vec::with_capacity(prefix.vin.len());
             for input in &prefix.vin {
                 let count = input.signature_count();
-                let mut sigs = Vec::with_capacity(count);
+                let mut sigs = Vec::with_capacity(prealloc(count));
                 for _ in 0..count {
                     sigs.push(r.read_array::<64>()?);
                 }
@@ -724,7 +724,7 @@ impl Block {
         let header = BlockHeader::read(r)?;
         let miner_tx = Transaction::read(r)?;
         let count = read_count(r)?;
-        let mut tx_hashes = Vec::with_capacity(count);
+        let mut tx_hashes = Vec::with_capacity(prealloc(count));
         for _ in 0..count {
             tx_hashes.push(r.read_array::<32>()?);
         }
@@ -785,6 +785,26 @@ impl Block {
     }
 }
 
+/// Largest number of elements reserved up front for an untrusted count.
+///
+/// `read_count` bounds a count by the remaining input bytes, but one wire byte
+/// can decode into a much larger in-memory element (about 112 bytes for a
+/// `TxIn`). Reserving `count` elements for a 100 MB blob would request
+/// gigabytes before a single element is parsed, and an allocation failure
+/// aborts the process. Vectors still grow to their real size as elements
+/// decode successfully.
+pub const MAX_PREALLOC: usize = 4096;
+
+/// Capacity to reserve for `count` untrusted elements.
+#[must_use]
+pub const fn prealloc(count: usize) -> usize {
+    if count < MAX_PREALLOC {
+        count
+    } else {
+        MAX_PREALLOC
+    }
+}
+
 /// Read a container element count and reject counts larger than the remaining
 /// input, mirroring the allocation guard in the C++ container reader.
 fn read_count(r: &mut Reader) -> Result<usize, CodecError> {
@@ -799,7 +819,7 @@ fn read_count(r: &mut Reader) -> Result<usize, CodecError> {
 /// Read a `std::vector<uint64_t>` whose elements are serialized as varints.
 fn read_varint_vec(r: &mut Reader) -> Result<Vec<u64>, CodecError> {
     let count = read_count(r)?;
-    let mut out = Vec::with_capacity(count);
+    let mut out = Vec::with_capacity(prealloc(count));
     for _ in 0..count {
         out.push(r.read_varint()?);
     }

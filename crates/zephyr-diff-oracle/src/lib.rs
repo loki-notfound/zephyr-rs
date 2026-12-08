@@ -965,7 +965,7 @@ pub fn check_wallet_vector(vectors: &WalletVectorsFile) -> Result<(), ParityErro
             &view_secret,
             subaddress.major,
             subaddress.minor,
-        );
+        )?;
         if to_hex(&d.0) != subaddress.spend_public || to_hex(&c.0) != subaddress.view_public {
             return Err(ParityError::Invalid(format!(
                 "subaddress {}/{} keys mismatch",
@@ -1029,7 +1029,7 @@ pub fn check_wallet_vector(vectors: &WalletVectorsFile) -> Result<(), ParityErro
         &view_secret,
         vectors.subaddresses[0].major,
         vectors.subaddresses[0].minor,
-    );
+    )?;
     let subaddress_derivation = key_derivation(&tx_public, &view_secret)?;
     for output in &vectors.subaddress_outputs {
         let expected_key = zephyr_crypto::derive_public_key(

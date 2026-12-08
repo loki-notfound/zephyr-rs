@@ -8,7 +8,7 @@
 //! Relayed transactions are re-parsed and checked with the consensus
 //! verifier, including CLSAG over rings resolved from the daemon's outputs.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -80,6 +80,20 @@ type ChainBlock = (
     BlockAssetTypeOutputIndices,
 );
 
+/// Ways a hostile daemon can corrupt the newest block of a `get_blocks`
+/// answer.
+#[derive(Clone, Default)]
+enum Tamper {
+    #[default]
+    None,
+    /// Replace the first transaction blob with this one.
+    SubstituteTx(Vec<u8>),
+    /// Drop the last output index of every transaction.
+    TruncateIndices,
+    /// Re-point the block at a parent the wallet never saw.
+    BreakLink,
+}
+
 struct Chain {
     blocks: Vec<ChainBlock>,
     ids: Vec<[u8; 32]>,
@@ -87,6 +101,10 @@ struct Chain {
     by_global: HashMap<u64, Member>,
     next_global: u64,
     relayed: Vec<String>,
+    /// Relayed transactions the daemon has since forgotten.
+    dropped: HashSet<String>,
+    tamper: Tamper,
+    fees: Option<FeeEstimate>,
 }
 
 impl Chain {
@@ -98,6 +116,9 @@ impl Chain {
             by_global: HashMap::new(),
             next_global: 0,
             relayed: Vec::new(),
+            dropped: HashSet::new(),
+            tamper: Tamper::None,
+            fees: None,
         };
         for (ordinal, asset) in Asset::ALL.iter().enumerate() {
             let mut list = Vec::new();
@@ -281,6 +302,9 @@ impl Daemon for MockDaemon {
         Ok(HF)
     }
     fn fee_estimate(&self) -> Result<FeeEstimate, DaemonError> {
+        if let Some(fees) = &self.0.lock().unwrap().fees {
+            return Ok(fees.clone());
+        }
         Ok(FeeEstimate {
             fee: 20_000,
             quantization_mask: 10_000,
@@ -302,7 +326,7 @@ impl Daemon for MockDaemon {
             .unwrap_or(0);
         let end = (start + 40).min(chain.blocks.len());
         let slice = &chain.blocks[start..end];
-        Ok(BlocksResponse {
+        let mut response = BlocksResponse {
             blocks: slice
                 .iter()
                 .map(|(block, txs, _, _)| BlockCompleteEntry {
@@ -317,7 +341,23 @@ impl Daemon for MockDaemon {
             output_indices: slice.iter().map(|entry| entry.2.clone()).collect(),
             asset_type_output_indices: slice.iter().map(|entry| entry.3.clone()).collect(),
             daemon_time: 0,
-        })
+        };
+        let last = response.blocks.len() - 1;
+        match &chain.tamper {
+            Tamper::None => {}
+            Tamper::SubstituteTx(blob) => response.blocks[last].txs[0] = blob.clone(),
+            Tamper::TruncateIndices => {
+                for tx in &mut response.output_indices[last].indices {
+                    tx.indices.pop();
+                }
+            }
+            Tamper::BreakLink => {
+                let mut block = Block::from_bytes(&response.blocks[last].block).unwrap();
+                block.header.prev_id = [7; 32];
+                response.blocks[last].block = block.to_bytes();
+            }
+        }
+        Ok(response)
     }
     fn get_hashes(
         &self,
@@ -400,11 +440,13 @@ impl Daemon for MockDaemon {
             .filter_map(|hex| {
                 let tx = Transaction::from_bytes(&from_hex(hex).ok()?).ok()?;
                 let hash = to_hex(&tx.hash());
-                txids.contains(&hash).then(|| DaemonTransaction {
-                    tx_hash: hash,
-                    as_hex: hex.clone(),
-                    in_pool: true,
-                    block_height: 0,
+                (txids.contains(&hash) && !chain.dropped.contains(&hash)).then(|| {
+                    DaemonTransaction {
+                        tx_hash: hash,
+                        as_hex: hex.clone(),
+                        in_pool: true,
+                        block_height: 0,
+                    }
                 })
             })
             .collect())
@@ -497,6 +539,7 @@ impl Harness {
             state: RpcState {
                 wallet: Mutex::new(Some(wallet)),
                 auth: None,
+                loopback_only: true,
             },
             chain,
             dir,
@@ -892,6 +935,7 @@ fn digest_auth_guards_every_request() {
     let mut request = HttpRequest {
         method: "POST".to_owned(),
         path: "/json_rpc".to_owned(),
+        target: "/json_rpc".to_owned(),
         headers: Vec::new(),
         body,
     };
@@ -915,4 +959,517 @@ fn digest_auth_guards_every_request() {
     assert_eq!(value["result"]["version"], 65_563);
     // Replaying the same nonce count is refused.
     assert_eq!(handle(&harness.state, &request).status, 401);
+}
+
+// ------------------------------------------------------------ prompt 08a
+
+fn wallet_address() -> Address {
+    let keys = keys_from_secrets(Network::Mainnet, secret(1), secret(2));
+    Address {
+        network: Network::Mainnet,
+        kind: AddressKind::Standard,
+        spend: keys.spend_public,
+        view: public_key_from_secret(&keys.view_secret),
+        payment_id: None,
+    }
+}
+
+fn stranger() -> Address {
+    let keys = keys_from_secrets(Network::Mainnet, secret(41), secret(42));
+    Address {
+        network: Network::Mainnet,
+        kind: AddressKind::Standard,
+        spend: keys.spend_public,
+        view: public_key_from_secret(&keys.view_secret),
+        payment_id: None,
+    }
+}
+
+/// A one-output RingCT ZPH payment of `amount` to `to` (a standard address,
+/// or a subaddress when `subaddress` is set), with an honest commitment.
+/// `extra` replaces the generated extra when given.
+fn payment(
+    to: &Address,
+    subaddress: bool,
+    tx_secret: &SecretKey,
+    amount: u64,
+    key_image: u8,
+    extra: Option<Vec<u8>>,
+) -> Transaction {
+    use zephyr_crypto::{commitment_mask, derivation_to_secret_key, encode_ecdh_v2};
+    let derivation = key_derivation(&to.view, tx_secret).unwrap();
+    let shared = derivation_to_secret_key(&derivation, 0);
+    let key = derive_public_key(&derivation, 0, &to.spend).unwrap();
+    let tx_public = if subaddress {
+        zephyr_crypto::scalar_mult_key(&to.spend, tx_secret).unwrap()
+    } else {
+        public_key_from_secret(tx_secret)
+    };
+    let extra = extra.unwrap_or_else(|| {
+        let mut extra = vec![0x01];
+        extra.extend_from_slice(&tx_public.0);
+        extra
+    });
+    let mut rct_base = vec![6_u8, 0];
+    rct_base.extend_from_slice(&encode_ecdh_v2(amount, &shared));
+    rct_base.extend_from_slice(
+        &CommitmentOpening::new(commitment_mask(&shared), amount)
+            .commitment()
+            .0,
+    );
+    let tx = Transaction {
+        prefix: TransactionPrefix {
+            version: 2,
+            unlock_time: 0,
+            vin: vec![TxIn::Key {
+                amount: 0,
+                asset_type: b"ZPH".to_vec(),
+                key_offsets: vec![3],
+                k_image: [key_image; 32],
+            }],
+            vout: vec![TxOut {
+                amount: 0,
+                target: TxOutTarget::TaggedKey {
+                    key: key.0,
+                    asset_type: b"ZPH".to_vec(),
+                    view_tag: derive_view_tag(&derivation, 0).0,
+                },
+            }],
+            extra,
+            pricing_record_height: 0,
+            amount_burnt: 0,
+            amount_minted: 0,
+        },
+        signatures: Vec::new(),
+        rct_base,
+        rct_prunable: Vec::new(),
+    };
+    // The blob must survive the wire like a daemon-served transaction.
+    assert_eq!(Transaction::from_bytes(&tx.to_bytes()).unwrap(), tx);
+    tx
+}
+
+impl Harness {
+    fn mine(&self, txs: Vec<Transaction>) {
+        let mut chain = self.chain.lock().unwrap();
+        let height = chain.ids.len() as u64;
+        let miner = Chain::miner_tx(height, Vec::new(), Vec::new());
+        chain.push_block_with(height, miner, txs);
+    }
+
+    fn mine_empty(&self, count: u64) {
+        for _ in 0..count {
+            self.mine(Vec::new());
+        }
+    }
+
+    fn zph_balance(&self) -> u64 {
+        self.ok("get_balance", json!({}))["balances"]
+            .get(0)
+            .map_or(0, |entry| entry["balance"].as_u64().unwrap())
+    }
+
+    fn set_restricted(&self, restricted: bool) {
+        self.state
+            .wallet
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .restricted = restricted;
+    }
+}
+
+/// `ZEPH-RS-06` / `ZR-09` (P0): `--restricted-rpc` denies spending, key
+/// export, and state changes with `WALLET_RPC_ERROR_CODE_DENIED`, while
+/// read-only methods keep working.
+#[test]
+fn zeph_rs_06_restricted_rpc_denies_spending_and_key_export() {
+    let harness = Harness::new("restricted");
+    harness.ok("refresh", json!({}));
+    let recipient = stranger();
+    // An unrestricted transfer first, so check_tx_key has something to prove.
+    let sent = harness.ok(
+        "transfer",
+        json!({"destinations": [{"amount": COIN, "address": recipient.encode()}], "get_tx_key": true}),
+    );
+    let txid = sent["tx_hash"].as_str().unwrap().to_owned();
+    let tx_key = sent["tx_key"].as_str().unwrap().to_owned();
+
+    harness.set_restricted(true);
+    let destination = json!([{"amount": COIN, "address": recipient.encode()}]);
+    let denied = [
+        ("transfer", json!({"destinations": destination})),
+        ("transfer_split", json!({"destinations": destination})),
+        ("sweep_all", json!({"address": recipient.encode()})),
+        ("query_key", json!({"key_type": "view_key"})),
+        ("query_key", json!({"key_type": "spend_key"})),
+        ("get_tx_key", json!({"txid": txid})),
+        ("create_address", json!({"account_index": 0})),
+        ("store", json!({})),
+        ("refresh", json!({})),
+        ("get_transfers", json!({"in": true})),
+        ("get_transfer_by_txid", json!({"txid": txid})),
+    ];
+    let relayed_before = harness.chain.lock().unwrap().relayed.len();
+    for (method, params) in denied {
+        let response = harness.call(method, params);
+        assert_eq!(response["error"]["code"], -7, "{method}: {response}");
+        assert_eq!(
+            response["error"]["message"], "Command unavailable in restricted mode.",
+            "{method}"
+        );
+    }
+    assert_eq!(harness.chain.lock().unwrap().relayed.len(), relayed_before);
+    assert_eq!(
+        harness.ok("get_address", json!({}))["addresses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    assert_eq!(harness.ok("get_version", json!({}))["version"], 65_563);
+    assert_eq!(harness.ok("get_height", json!({}))["height"], CHAIN_BLOCKS);
+    // ZPH is pending after the transfer; the other assets still report.
+    assert_eq!(
+        harness.ok("get_balance", json!({"all_assets": true}))["balances"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(harness.ok("get_address", json!({}))["address"].is_string());
+    let checked = harness.ok(
+        "check_tx_key",
+        json!({"txid": txid, "tx_key": tx_key, "address": recipient.encode()}),
+    );
+    assert_eq!(checked["received_amounts"], json!([COIN]));
+
+    harness.set_restricted(false);
+    assert!(harness
+        .call("query_key", json!({"key_type": "view_key"}))
+        .get("error")
+        .is_none());
+}
+
+/// `ZEPH-RS-09` / `ZR-07` (P1): a block holding a transaction with an
+/// unknown extra tag `0xfe`, one with a public key that is not a curve point,
+/// and a valid owned payment syncs past the block and credits the payment.
+#[test]
+fn zeph_rs_09_refresh_survives_odd_transactions() {
+    let harness = Harness::new("odd-extra");
+    harness.ok("refresh", json!({}));
+    let me = wallet_address();
+    let mut junk = vec![0xfe, 0x12, 0x34];
+    junk.push(0x01);
+    junk.extend_from_slice(&public_key_from_secret(&secret(900)).0);
+    let unknown_tag = payment(&me, false, &secret(900), 4 * COIN, 0x91, Some(junk));
+    let bad_point = (0_u8..=255)
+        .map(|byte| {
+            let mut bytes = [0_u8; 32];
+            bytes[0] = byte;
+            bytes[1] = 0x5a;
+            bytes
+        })
+        .find(|bytes| PublicKey::from_bytes(*bytes).is_err())
+        .unwrap();
+    let mut bad_extra = vec![0x01];
+    bad_extra.extend_from_slice(&bad_point);
+    let bad_key = payment(&me, false, &secret(901), 5 * COIN, 0x92, Some(bad_extra));
+    let valid = payment(&me, false, &secret(902), 6 * COIN, 0x93, None);
+    harness.mine(vec![unknown_tag, bad_key, valid]);
+    harness.mine_empty(1);
+
+    let refreshed = harness.ok("refresh", json!({}));
+    assert_eq!(refreshed["blocks_fetched"], 2);
+    assert_eq!(refreshed["received_money"], true);
+    assert_eq!(
+        harness.ok("get_height", json!({}))["height"],
+        CHAIN_BLOCKS + 2
+    );
+    assert_eq!(harness.zph_balance(), 50 * COIN + 6 * COIN);
+}
+
+/// `ZEPH-RS-15` / `ZR-17` (P1): a daemon that substitutes transaction blobs
+/// under a genuine block, truncates output indices, or serves a block that
+/// does not link to the wallet's chain is refused; nothing is credited and
+/// the next honest answer syncs normally.
+#[test]
+fn zeph_rs_15_hostile_daemon_block_data_is_refused() {
+    let harness = Harness::new("hostile-blocks");
+    harness.ok("refresh", json!({}));
+    let honest = payment(&stranger(), false, &secret(910), 3 * COIN, 0xa1, None);
+    harness.mine(vec![honest]);
+    let forged = payment(
+        &wallet_address(),
+        false,
+        &secret(911),
+        900 * COIN,
+        0xa2,
+        None,
+    )
+    .to_bytes();
+    for (tamper, reason) in [
+        (Tamper::SubstituteTx(forged), "does not match the block"),
+        (Tamper::TruncateIndices, "output indices"),
+        (Tamper::BreakLink, "does not link to its parent"),
+    ] {
+        harness.chain.lock().unwrap().tamper = tamper;
+        let response = harness.call("refresh", json!({}));
+        let message = response["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        assert!(message.contains(reason), "{reason}: {response}");
+        assert_eq!(harness.ok("get_height", json!({}))["height"], CHAIN_BLOCKS);
+        assert_eq!(harness.zph_balance(), 50 * COIN);
+    }
+    harness.chain.lock().unwrap().tamper = Tamper::None;
+    assert_eq!(harness.ok("refresh", json!({}))["blocks_fetched"], 1);
+    assert_eq!(harness.zph_balance(), 50 * COIN);
+}
+
+/// `ZEPH-RS-15` / `ZR-21`: a daemon fee estimate above the safety ceiling, or
+/// a quantization mask larger than the C++ constant, is refused instead of
+/// silently draining the transfer into the fee.
+#[test]
+fn zeph_rs_15_daemon_fee_estimates_are_capped() {
+    let harness = Harness::new("fee-cap");
+    harness.ok("refresh", json!({}));
+    let destination = json!([{"amount": COIN, "address": stranger().encode()}]);
+    harness.chain.lock().unwrap().fees = Some(FeeEstimate {
+        fee: 20_000,
+        quantization_mask: 10_000,
+        fees: vec![20_000, 80_000, 320_000, 4_000_000_000],
+    });
+    let response = harness.call(
+        "transfer",
+        json!({"destinations": destination, "priority": 4}),
+    );
+    assert_eq!(response["error"]["code"], -4, "{response}");
+    assert!(response["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("safety ceiling"));
+    harness.chain.lock().unwrap().fees = Some(FeeEstimate {
+        fee: 20_000,
+        quantization_mask: 1_000_000_000_000,
+        fees: vec![20_000, 80_000, 320_000, 4_000_000],
+    });
+    let response = harness.call("transfer", json!({"destinations": destination}));
+    assert_eq!(response["error"]["code"], -4, "{response}");
+    let response = harness.call("sweep_all", json!({"address": stranger().encode()}));
+    assert_eq!(response["error"]["code"], -4, "{response}");
+    assert!(harness.chain.lock().unwrap().relayed.is_empty());
+
+    harness.chain.lock().unwrap().fees = None;
+    harness.ok(
+        "transfer",
+        json!({"destinations": destination, "priority": 4}),
+    );
+}
+
+fn rpc_request(headers: &[(&str, &str)]) -> HttpRequest {
+    HttpRequest {
+        method: "POST".to_owned(),
+        path: "/json_rpc".to_owned(),
+        target: "/json_rpc".to_owned(),
+        headers: headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect(),
+        body: br#"{"jsonrpc":"2.0","id":1,"method":"get_version"}"#.to_vec(),
+    }
+}
+
+/// `ZEPH-RS-15` / `ZR-20`: with RPC login disabled, browser requests are
+/// refused: a cross-origin "simple" POST (`text/plain`, no `Content-Type`),
+/// a non-loopback `Host` (DNS rebinding), and a foreign `Origin`.
+#[test]
+fn zeph_rs_15_unauthenticated_rpc_refuses_browser_requests() {
+    let mut harness = Harness::new("csrf");
+    let json = ("content-type", "application/json");
+    let host = ("host", "127.0.0.1:18082");
+    for (headers, status) in [
+        (vec![host], 415),
+        (vec![("content-type", "text/plain"), host], 415),
+        (
+            vec![("content-type", "application/x-www-form-urlencoded"), host],
+            415,
+        ),
+        (vec![json], 403),
+        (vec![json, ("host", "evil.example:18082")], 403),
+        (vec![json, ("host", "127.0.0.1.evil.example")], 403),
+        (vec![json, host, ("origin", "http://evil.example")], 403),
+        (vec![json, host], 200),
+        (
+            vec![
+                ("content-type", "Application/JSON; charset=utf-8"),
+                ("host", "localhost:18082"),
+            ],
+            200,
+        ),
+        (
+            vec![
+                json,
+                ("host", "[::1]:18082"),
+                ("origin", "http://localhost:3000"),
+            ],
+            200,
+        ),
+    ] {
+        let response = handle(&harness.state, &rpc_request(&headers));
+        assert_eq!(response.status, status, "{headers:?}");
+    }
+    // A confirmed external bind relies on the Content-Type check only.
+    harness.state.loopback_only = false;
+    let response = handle(
+        &harness.state,
+        &rpc_request(&[json, ("host", "wallet.lan:18082")]),
+    );
+    assert_eq!(response.status, 200);
+    // With Digest authentication the browser checks do not apply.
+    harness.state.auth = Some(DigestAuth::new(Credentials::parse("u:p").unwrap()));
+    assert_eq!(handle(&harness.state, &rpc_request(&[])).status, 401);
+}
+
+/// `ZEPH-RS-14` / `ZR-19` / `ZR-18` (P1): transaction keys are on disk as
+/// soon as a transfer is committed (no `store` call, no clean shutdown), and
+/// a relayed spend the daemon later forgets is released after
+/// `PENDING_SPEND_EXPIRY_BLOCKS` instead of locking the funds forever.
+#[test]
+fn zeph_rs_14_tx_keys_persist_and_dropped_spends_expire() {
+    let harness = Harness::new("pending");
+    harness.ok("refresh", json!({}));
+    let sent = harness.ok(
+        "transfer",
+        json!({"destinations": [{"amount": COIN, "address": stranger().encode()}], "get_tx_key": true}),
+    );
+    let txid = sent["tx_hash"].as_str().unwrap().to_owned();
+    assert_eq!(harness.zph_balance(), 0);
+
+    // Simulated crash: reopen from disk without ever calling `store`.
+    let reopened = WalletService::open(
+        keys_from_secrets(Network::Mainnet, secret(1), secret(2)),
+        harness.dir.join("wallet.json"),
+        Box::new(MockDaemon(Arc::clone(&harness.chain))),
+    )
+    .unwrap();
+    let keys = reopened
+        .tx_keys(&zephyr_crypto::Hash(
+            from_hex(&txid).unwrap().try_into().unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(
+        keys.iter().map(|key| to_hex(&key.0)).collect::<String>(),
+        sent["tx_key"].as_str().unwrap()
+    );
+    drop(reopened);
+
+    // Still in the pool after the expiry window: the spend stays pending.
+    harness.mine_empty(zephyr_wallet::PENDING_SPEND_EXPIRY_BLOCKS);
+    harness.ok("refresh", json!({}));
+    assert_eq!(harness.zph_balance(), 0);
+    assert_eq!(
+        harness.ok("get_transfers", json!({"pending": true}))["pending"][0]["txid"],
+        txid
+    );
+
+    // The daemon drops it: inputs come back and the entry is failed.
+    harness.chain.lock().unwrap().dropped.insert(txid.clone());
+    harness.mine_empty(1);
+    harness.ok("refresh", json!({}));
+    assert_eq!(harness.zph_balance(), 50 * COIN);
+    let history = harness.ok("get_transfers", json!({"pending": true, "failed": true}));
+    assert!(history.get("pending").is_none(), "{history}");
+    assert_eq!(history["failed"][0]["txid"], txid);
+    assert_eq!(history["failed"][0]["type"], "failed");
+    // The released output can be spent again.
+    harness.ok(
+        "transfer",
+        json!({"destinations": [{"amount": COIN, "address": stranger().encode()}]}),
+    );
+}
+
+/// `ZEPH-RS-17` / `ZEPH-RS-16` (P1): `create_address` registers one new
+/// lookahead index per address instead of rebuilding the whole 10,200 entry
+/// table each time (quadratic work under the wallet lock), and payments to
+/// the extended lookahead are still found.
+#[test]
+fn zeph_rs_17_create_address_is_linear_and_extends_the_lookahead() {
+    let harness = Harness::new("create-address");
+    harness.ok("refresh", json!({}));
+    let started = std::time::Instant::now();
+    let created = harness.ok(
+        "create_address",
+        json!({"account_index": 0, "count": 3_000}),
+    );
+    // The old implementation needed about 3,000 x 10,200 derivations here.
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(created["address_indices"].as_array().unwrap().len(), 3_000);
+    let keys = keys_from_secrets(Network::Mainnet, secret(1), secret(2));
+    let (spend, view) =
+        zephyr_crypto::subaddress_public_keys(&keys.spend_public, &keys.view_secret, 0, 2_999)
+            .unwrap();
+    let expected = Address {
+        network: Network::Mainnet,
+        kind: AddressKind::Subaddress,
+        spend,
+        view,
+        payment_id: None,
+    };
+    assert_eq!(created["addresses"][2_998], expected.encode());
+
+    // 3,001 created addresses: the lookahead now reaches minor 3,200.
+    let (spend, view) =
+        zephyr_crypto::subaddress_public_keys(&keys.spend_public, &keys.view_secret, 0, 3_200)
+            .unwrap();
+    let edge = Address {
+        network: Network::Mainnet,
+        kind: AddressKind::Subaddress,
+        spend,
+        view,
+        payment_id: None,
+    };
+    harness.mine(vec![payment(
+        &edge,
+        true,
+        &secret(920),
+        2 * COIN,
+        0xb1,
+        None,
+    )]);
+    let refreshed = harness.ok("refresh", json!({}));
+    assert_eq!(refreshed["received_money"], true);
+    let per_subaddress = &harness.ok("get_balance", json!({}))["balances"][0]["per_subaddress"];
+    assert!(per_subaddress
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["address_index"] == 3_200 && entry["balance"] == 2 * COIN));
+    // Receiving there grows the account to 3,201 addresses.
+    assert_eq!(
+        harness.ok("get_address", json!({"account_index": 0}))["addresses"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3_201
+    );
+}
+
+/// `ZEPH-RS-18`: a non-canonical transaction secret key is
+/// `WALLET_RPC_ERROR_CODE_WRONG_KEY`, not silently reduced.
+#[test]
+fn zeph_rs_18_check_tx_key_rejects_non_canonical_keys() {
+    let harness = Harness::new("wrong-key");
+    let response = harness.call(
+        "check_tx_key",
+        json!({"txid": "11".repeat(32), "tx_key": "ff".repeat(32), "address": stranger().encode()}),
+    );
+    assert_eq!(response["error"]["code"], -25, "{response}");
 }
