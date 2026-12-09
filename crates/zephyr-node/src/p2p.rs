@@ -1672,164 +1672,13 @@ impl LevinClient {
         if entry.pruned {
             return Err(P2pError::PrunedBlock);
         }
-        let parent = match store.tip()? {
-            Some((height, hash)) => {
-                let meta = store.height_meta(height)?;
-                Some(ChainLink {
-                    height,
-                    hash,
-                    timestamp: meta.map_or(0, |meta| meta.timestamp),
-                    cumulative_difficulty: store.cumulative_difficulty(height)?.unwrap_or_default(),
-                })
-            }
-            None => None,
+        let committer = BlockCommitter {
+            network: self.network,
+            fixed_difficulty: self.fixed_difficulty,
+            pow: self.pow.clone(),
+            trusted_import: false,
         };
-        let parent_hash = parent.map_or([0_u8; 32], |parent| parent.hash);
-        let height = parent.map_or(1, |parent| parent.height.saturating_add(1));
-        let invalid = |reason: String| P2pError::InvalidBlock { height, reason };
-        let block =
-            Block::from_bytes(&entry.block).map_err(|error| P2pError::Epee(error.to_string()))?;
-        let id = block.id();
-        if id != expected {
-            return Err(invalid(format!(
-                "block id {} does not match requested {}",
-                to_hex(&id),
-                to_hex(&expected)
-            )));
-        }
-        if block.header.prev_id != parent_hash {
-            return Err(invalid(
-                "previous id does not match the local tip".to_owned(),
-            ));
-        }
-        if entry.txs.len() != block.tx_hashes.len() {
-            return Err(invalid(format!(
-                "block carries {} transactions, expected {}",
-                entry.txs.len(),
-                block.tx_hashes.len()
-            )));
-        }
-        let mut transactions = Vec::with_capacity(entry.txs.len());
-        let mut transaction_map = HashMap::with_capacity(entry.txs.len());
-        let mut referenced_pricing = HashMap::new();
-        let mut block_weight = block.miner_tx.to_bytes().len() as u64;
-        for (blob, hash) in entry.txs.iter().zip(block.tx_hashes.iter()) {
-            let transaction =
-                Transaction::from_bytes(blob).map_err(|error| P2pError::Epee(error.to_string()))?;
-            if transaction.hash() != *hash {
-                return Err(invalid(format!(
-                    "transaction {} does not hash to its id",
-                    to_hex(hash)
-                )));
-            }
-            // `ZEPH-RS-03`: the referenced record is resolved for every
-            // transaction that names one or moves between assets, never only
-            // for `is_conversion()` (which needs both amounts non-zero).
-            let reference = transaction.prefix.pricing_record_height;
-            if (reference != 0 || moves_between_assets(&transaction))
-                && !referenced_pricing.contains_key(&reference)
-            {
-                if let Some(pricing_record) = store.pricing_record(reference)? {
-                    referenced_pricing.insert(reference, pricing_record);
-                }
-            }
-            block_weight = block_weight.saturating_add(blob.len() as u64);
-            transaction_map.insert(*hash, transaction);
-            transactions.push((*hash, blob.to_vec()));
-        }
-
-        let next_version = next_block_version(store, self.network)?;
-        let difficulty = next_difficulty_for_store(store, self.fixed_difficulty, next_version)?;
-        let recent_timestamps = store.recent_timestamps(TIMESTAMP_CHECK_WINDOW)?;
-        let pricing_history = store.pricing_history(900)?;
-        let parent_reserve = match parent {
-            Some(parent) => store.reserve_snapshot(parent.height)?,
-            None => None,
-        };
-        let supply = parent_reserve.as_ref().map(|snapshot| snapshot.supply);
-        // `get_block_reward` from the emission curve; the coinbase output sum
-        // mixes miner reward, fees, and yield outputs and is not the base
-        // reward (`ZEPH-RS-11`).
-        let weights = store.recent_weights(REWARD_BLOCKS_WINDOW)?;
-        let base_reward = match &parent_reserve {
-            Some(snapshot) => Some(
-                block_reward(
-                    weight_median(&weights),
-                    block_weight,
-                    snapshot.already_generated_coins,
-                )
-                .ok_or_else(|| invalid("block weight exceeds the reward limit".to_owned()))?,
-            ),
-            None => None,
-        };
-
-        let mut config = ValidatorConfig::for_network(self.network);
-        config.fixed_difficulty = Some(difficulty);
-        if schedule(self.network).forks.is_empty() {
-            // Only a network without a static schedule (fakechain) takes its
-            // hard fork version from the block itself (`ZR-25`).
-            config.hf_override = Some(block.header.major_version);
-        }
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_secs());
-        let context = ValidationContext {
-            height,
-            parent,
-            recent_timestamps: &recent_timestamps,
-            pricing_history: &pricing_history,
-            referenced_pricing: &referenced_pricing,
-            supply: supply.as_ref(),
-            transactions: &transaction_map,
-            base_reward,
-            block_weight,
-            now: Some(now),
-            ledger: Some(store),
-        };
-        let mut validator = BlockValidator::new(config);
-        if let Some(pow) = &self.pow {
-            validator = validator.with_shared_pow(SharedPowVerifier::clone(pow));
-        }
-        let validated = validator
-            .validate_block(&block, &context)
-            .map_err(|error| invalid(error.to_string()))?;
-
-        let mut record = BlockRecord::new(height, id);
-        record.prev_hash = block.header.prev_id;
-        record.header_blob = block.header.to_bytes();
-        record.block_blob = Some(entry.block.to_vec());
-        record.timestamp = block.header.timestamp;
-        record.major_version = block.header.major_version;
-        record.minor_version = block.header.minor_version;
-        record.nonce = block.header.nonce;
-        record.difficulty = validated.difficulty;
-        record.cumulative_difficulty = validated.cumulative_difficulty;
-        record.reward = coinbase_reward(&block);
-        record.block_weight = block_weight;
-        record.pricing_record = Some(block.header.pricing_record.clone());
-        record.tx_hashes = block.tx_hashes.clone();
-        record.transactions = transactions;
-        record.reserve = match (
-            validated.reserve_state.as_ref(),
-            &parent_reserve,
-            base_reward,
-        ) {
-            (Some(supply), Some(parent), Some(base_reward)) => {
-                let mut generated = base_reward;
-                if height == HF_VERSION_V11_FORK_HEIGHT {
-                    generated = generated.saturating_add(UNAUDITABLE_ZEPH_AMOUNT);
-                }
-                let already_generated_coins =
-                    next_generated_coins(parent.already_generated_coins, generated);
-                Some(build_reserve_snapshot(
-                    height,
-                    supply,
-                    already_generated_coins,
-                    height,
-                ))
-            }
-            _ => None,
-        };
+        let record = committer.prepare(store, Some(expected), &entry.block, &entry.txs)?;
         store.commit_block(&record)?;
         Ok(())
     }
@@ -1883,6 +1732,216 @@ impl LevinClient {
     fn recv(&mut self) -> Result<ZephyrMessage, P2pError> {
         let deadline = self.read_deadline;
         self.framing.read_with_deadline(&mut self.stream, deadline)
+    }
+}
+
+/// Validates one block against the store tip with the production consensus
+/// policy and builds its [`BlockRecord`].
+///
+/// This is the single block path shared by Levin sync (`LevinClient`) and
+/// the `blockchain.raw` bootstrap import, so both apply exactly the same
+/// rules. `trusted_import` relaxes only the proof of work and the RingCT
+/// cryptography (see [`ValidatorConfig::trusted_import`]).
+#[derive(Clone)]
+pub struct BlockCommitter {
+    /// Network whose consensus rules apply.
+    pub network: Network,
+    /// Fixed difficulty, test networks only.
+    pub fixed_difficulty: Option<u64>,
+    /// Proof of work backend, consulted in `pow-verify` builds.
+    pub pow: Option<SharedPowVerifier>,
+    /// Skip the proof of work and RingCT cryptography of a trusted local
+    /// bootstrap file.
+    pub trusted_import: bool,
+}
+
+impl core::fmt::Debug for BlockCommitter {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("BlockCommitter")
+            .field("network", &self.network)
+            .field("fixed_difficulty", &self.fixed_difficulty)
+            .field("pow", &self.pow.is_some())
+            .field("trusted_import", &self.trusted_import)
+            .finish()
+    }
+}
+
+impl BlockCommitter {
+    /// Validate one block on top of the store tip and build the record that
+    /// [`NodeStore::commit_block`] stores, without writing anything.
+    ///
+    /// `expected` is the id the block must hash to, when the caller knows
+    /// it. `tx_blobs` are the non-coinbase transaction blobs in block order.
+    pub fn prepare<B: AsRef<[u8]>>(
+        &self,
+        store: &NodeStore,
+        expected: Option<Hash32>,
+        block_blob: &[u8],
+        tx_blobs: &[B],
+    ) -> Result<BlockRecord, P2pError> {
+        let parent = match store.tip()? {
+            Some((height, hash)) => {
+                let meta = store.height_meta(height)?;
+                Some(ChainLink {
+                    height,
+                    hash,
+                    timestamp: meta.map_or(0, |meta| meta.timestamp),
+                    cumulative_difficulty: store.cumulative_difficulty(height)?.unwrap_or_default(),
+                })
+            }
+            None => None,
+        };
+        let parent_hash = parent.map_or([0_u8; 32], |parent| parent.hash);
+        let height = parent.map_or(1, |parent| parent.height.saturating_add(1));
+        let invalid = |reason: String| P2pError::InvalidBlock { height, reason };
+        let block =
+            Block::from_bytes(block_blob).map_err(|error| P2pError::Epee(error.to_string()))?;
+        let id = block.id();
+        if let Some(expected) = expected {
+            if id != expected {
+                return Err(invalid(format!(
+                    "block id {} does not match requested {}",
+                    to_hex(&id),
+                    to_hex(&expected)
+                )));
+            }
+        }
+        if block.header.prev_id != parent_hash {
+            return Err(invalid(
+                "previous id does not match the local tip".to_owned(),
+            ));
+        }
+        if tx_blobs.len() != block.tx_hashes.len() {
+            return Err(invalid(format!(
+                "block carries {} transactions, expected {}",
+                tx_blobs.len(),
+                block.tx_hashes.len()
+            )));
+        }
+        let mut transactions = Vec::with_capacity(tx_blobs.len());
+        let mut transaction_map = HashMap::with_capacity(tx_blobs.len());
+        let mut referenced_pricing = HashMap::new();
+        let mut block_weight = block.miner_tx.to_bytes().len() as u64;
+        for (blob, hash) in tx_blobs.iter().zip(block.tx_hashes.iter()) {
+            let blob = blob.as_ref();
+            let transaction =
+                Transaction::from_bytes(blob).map_err(|error| P2pError::Epee(error.to_string()))?;
+            if transaction.hash() != *hash {
+                return Err(invalid(format!(
+                    "transaction {} does not hash to its id",
+                    to_hex(hash)
+                )));
+            }
+            // `ZEPH-RS-03`: the referenced record is resolved for every
+            // transaction that names one or moves between assets, never only
+            // for `is_conversion()` (which needs both amounts non-zero).
+            let reference = transaction.prefix.pricing_record_height;
+            if (reference != 0 || moves_between_assets(&transaction))
+                && !referenced_pricing.contains_key(&reference)
+            {
+                if let Some(pricing_record) = store.pricing_record(reference)? {
+                    referenced_pricing.insert(reference, pricing_record);
+                }
+            }
+            block_weight = block_weight.saturating_add(blob.len() as u64);
+            transaction_map.insert(*hash, transaction);
+            transactions.push((*hash, blob.to_vec()));
+        }
+
+        let next_version = next_block_version(store, self.network)?;
+        let difficulty = next_difficulty_for_store(store, self.fixed_difficulty, next_version)?;
+        let recent_timestamps = store.recent_timestamps(TIMESTAMP_CHECK_WINDOW)?;
+        let pricing_history = store.pricing_history(900)?;
+        let parent_reserve = match parent {
+            Some(parent) => store.reserve_snapshot(parent.height)?,
+            None => None,
+        };
+        let supply = parent_reserve.as_ref().map(|snapshot| snapshot.supply);
+        // `get_block_reward` from the emission curve; the coinbase output sum
+        // mixes miner reward, fees, and yield outputs and is not the base
+        // reward (`ZEPH-RS-11`).
+        let weights = store.recent_weights(REWARD_BLOCKS_WINDOW)?;
+        let base_reward = match &parent_reserve {
+            Some(snapshot) => Some(
+                block_reward(
+                    weight_median(&weights),
+                    block_weight,
+                    snapshot.already_generated_coins,
+                )
+                .ok_or_else(|| invalid("block weight exceeds the reward limit".to_owned()))?,
+            ),
+            None => None,
+        };
+
+        let mut config = ValidatorConfig::for_network(self.network);
+        config.fixed_difficulty = Some(difficulty);
+        config.trusted_import = self.trusted_import;
+        if schedule(self.network).forks.is_empty() {
+            // Only a network without a static schedule (fakechain) takes its
+            // hard fork version from the block itself (`ZR-25`).
+            config.hf_override = Some(block.header.major_version);
+        }
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs());
+        let context = ValidationContext {
+            height,
+            parent,
+            recent_timestamps: &recent_timestamps,
+            pricing_history: &pricing_history,
+            referenced_pricing: &referenced_pricing,
+            supply: supply.as_ref(),
+            transactions: &transaction_map,
+            base_reward,
+            block_weight,
+            now: Some(now),
+            ledger: Some(store),
+        };
+        let mut validator = BlockValidator::new(config);
+        if let Some(pow) = &self.pow {
+            validator = validator.with_shared_pow(SharedPowVerifier::clone(pow));
+        }
+        let validated = validator
+            .validate_block(&block, &context)
+            .map_err(|error| invalid(error.to_string()))?;
+
+        let mut record = BlockRecord::new(height, id);
+        record.prev_hash = block.header.prev_id;
+        record.header_blob = block.header.to_bytes();
+        record.block_blob = Some(block_blob.to_vec());
+        record.timestamp = block.header.timestamp;
+        record.major_version = block.header.major_version;
+        record.minor_version = block.header.minor_version;
+        record.nonce = block.header.nonce;
+        record.difficulty = validated.difficulty;
+        record.cumulative_difficulty = validated.cumulative_difficulty;
+        record.reward = coinbase_reward(&block);
+        record.block_weight = block_weight;
+        record.pricing_record = Some(block.header.pricing_record.clone());
+        record.tx_hashes = block.tx_hashes.clone();
+        record.transactions = transactions;
+        record.reserve = match (
+            validated.reserve_state.as_ref(),
+            &parent_reserve,
+            base_reward,
+        ) {
+            (Some(supply), Some(parent), Some(base_reward)) => {
+                let mut generated = base_reward;
+                if height == HF_VERSION_V11_FORK_HEIGHT {
+                    generated = generated.saturating_add(UNAUDITABLE_ZEPH_AMOUNT);
+                }
+                let already_generated_coins =
+                    next_generated_coins(parent.already_generated_coins, generated);
+                Some(build_reserve_snapshot(
+                    height,
+                    supply,
+                    already_generated_coins,
+                    height,
+                ))
+            }
+            _ => None,
+        };
+        Ok(record)
     }
 }
 

@@ -561,6 +561,14 @@ pub struct ValidatorConfig {
     /// fixtures only know the summed coinbase output from the golden header,
     /// which is not the base reward, so they turn this off.
     pub require_coinbase_amounts: bool,
+    /// Whether this block comes from a trusted local bootstrap import
+    /// (`zephyrd-rs import-raw --trusted-import`). When true the proof of
+    /// work and the RingCT cryptography (`verRctSemanticsSimple` and CLSAG)
+    /// are skipped, like the C++ `blockchain_import` fast path. Every other
+    /// rule (linkage, coinbase, pricing records, reserve, ring member
+    /// resolution, key images) still applies. Both constructors set it to
+    /// false, and P2P sync never sets it.
+    pub trusted_import: bool,
 }
 
 impl ValidatorConfig {
@@ -585,6 +593,7 @@ impl ValidatorConfig {
             require_ledger: false,
             history_complete: false,
             require_coinbase_amounts: false,
+            trusted_import: false,
         }
     }
 
@@ -610,6 +619,7 @@ impl ValidatorConfig {
             require_ledger: true,
             history_complete: true,
             require_coinbase_amounts: true,
+            trusted_import: false,
         }
     }
 
@@ -728,7 +738,7 @@ impl BlockValidator {
     /// the `pow-verify` feature is on and a backend is installed.
     #[must_use]
     pub fn verifies_pow(&self) -> bool {
-        cfg!(feature = "pow-verify") && self.pow.is_some()
+        cfg!(feature = "pow-verify") && self.pow.is_some() && !self.config.trusted_import
     }
 
     /// Configuration in use.
@@ -1037,6 +1047,9 @@ impl BlockValidator {
         difficulty: u64,
         height: u64,
     ) -> Result<bool, ValidationError> {
+        if self.config.trusted_import {
+            return Ok(false);
+        }
         #[cfg(feature = "pow-verify")]
         {
             let pow = self
@@ -1401,8 +1414,12 @@ impl BlockValidator {
         // RingCT. Audit transactions belong to HF8 and HF10 only and are
         // outside the `verRctSemanticsSimple2` port; a conversion whose
         // reference is outside a replay fixture has no rate to check.
-        let checks_semantics =
-            !audit && (matches!(classification, TxClassification::Transfer(_)) || rate.is_some());
+        // A trusted bootstrap import still resolves every ring member (input
+        // maturity and output existence) but skips the RingCT cryptography.
+        let verify_crypto = !self.config.trusted_import;
+        let checks_semantics = verify_crypto
+            && !audit
+            && (matches!(classification, TxClassification::Transfer(_)) || rate.is_some());
         if checks_semantics || ctx.ledger.is_some() {
             let rct = tx
                 .rct()
@@ -1416,8 +1433,10 @@ impl BlockValidator {
                     RingError::Ledger(error) => error,
                     RingError::Invalid(reason) => invalid(reason),
                 })?;
-                verify_clsags(tx, &rct, &rings)
-                    .map_err(|error| invalid(format!("RingCT signatures: {error}")))?;
+                if verify_crypto {
+                    verify_clsags(tx, &rct, &rings)
+                        .map_err(|error| invalid(format!("RingCT signatures: {error}")))?;
+                }
             }
         }
 

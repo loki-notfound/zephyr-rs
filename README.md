@@ -37,6 +37,13 @@ With `randomx` enabled, the node checks each synced block and reorg candidate wi
 
 A default build stays pure Rust and skips PoW checks, so it reports `untrusted: true`.
 
+### Import a C++ chain
+
+`zephyrd-rs import-raw --input ./blockchain.raw --network mainnet --data-dir ./zephyr-data` migrates a `zephyr-blockchain-export` file into `chain.redb`.
+By default every block passes full consensus validation, plus RandomX PoW in a `randomx` build.
+`--trusted-import` skips PoW and RingCT signatures for a file exported from your own node, but still checks linkage, heights and every ledger table.
+Commits land in batches of `--batch-size` blocks, and a rerun resumes after the last stored block.
+
 ### Wallet RPC
 
 ```sh

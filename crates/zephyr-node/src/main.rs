@@ -25,14 +25,25 @@
 //!     --add-exclusive-node 127.0.0.1:17766 \
 //!     --rpc-bind-ip 127.0.0.1 --rpc-bind-port 17767
 //! ```
+//!
+//! `zephyrd-rs import-raw` migrates a `blockchain.raw` written by the C++
+//! `zephyr-blockchain-export` into `chain.redb` (see `zephyr_node::import`):
+//!
+//! ```text
+//! zephyrd-rs import-raw --input ./blockchain.raw --network mainnet \
+//!     --data-dir ./zephyr-data [--verify | --trusted-import] [--batch-size 1000]
+//! ```
 #![forbid(unsafe_code)]
 
+use std::fs::File;
+use std::io::BufReader;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
+use zephyr_node::import::{import_raw, ImportMode, ImportOptions, DEFAULT_BATCH_SIZE};
 use zephyr_node::p2p::{ChainState, LevinClient, SyncReport};
 use zephyr_node::rpc::RpcServer;
 use zephyr_node::{NodeStore, SharedPowVerifier};
@@ -64,7 +75,12 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), String> {
-    let options = parse_options(std::env::args().skip(1))?;
+    let mut args = std::env::args().skip(1).peekable();
+    if args.peek().map(String::as_str) == Some("import-raw") {
+        args.next();
+        return run_import(parse_import_options(args)?);
+    }
+    let options = parse_options(args)?;
     check_policy(&options)?;
     std::fs::create_dir_all(&options.data_dir)
         .map_err(|error| format!("cannot create data directory: {error}"))?;
@@ -149,6 +165,176 @@ fn run() -> Result<(), String> {
     );
     server.run();
     Ok(())
+}
+
+/// Options of `zephyrd-rs import-raw`.
+#[derive(Debug)]
+struct ImportCli {
+    input: PathBuf,
+    network: Network,
+    data_dir: PathBuf,
+    mode: ImportMode,
+    batch_size: u64,
+    fixed_difficulty: Option<u64>,
+}
+
+fn run_import(cli: ImportCli) -> Result<(), String> {
+    if cli.fixed_difficulty.is_some() && cli.network == Network::Mainnet {
+        return Err(
+            "--fixed-difficulty is only allowed on testnet, stagenet, or fakechain".to_owned(),
+        );
+    }
+    let input = File::open(&cli.input)
+        .map_err(|error| format!("cannot open {}: {error}", cli.input.display()))?;
+    std::fs::create_dir_all(&cli.data_dir)
+        .map_err(|error| format!("cannot create data directory: {error}"))?;
+    let store = Arc::new(
+        NodeStore::open(cli.data_dir.join("chain.redb"))
+            .map_err(|error| format!("cannot open the chain store: {error}"))?,
+    );
+
+    let mut options = ImportOptions::new(cli.network);
+    options.mode = cli.mode;
+    options.batch_size = cli.batch_size;
+    options.fixed_difficulty = cli.fixed_difficulty;
+    match cli.mode {
+        ImportMode::Verify => {
+            let pow = select_pow(&store, cli.fixed_difficulty);
+            eprintln!(
+                "zephyrd-rs: import-raw verifies every block; {}",
+                pow.describe()
+            );
+            options.pow = pow.backend;
+        }
+        ImportMode::Trusted => eprintln!(
+            "zephyrd-rs: WARNING: --trusted-import skips proof of work and RingCT signature \
+             checks; use it only for a blockchain.raw exported from your own node"
+        ),
+    }
+
+    let report = import_raw(
+        &store,
+        BufReader::with_capacity(1 << 20, input),
+        &options,
+        &mut |progress| {
+            eprintln!(
+                "zephyrd-rs: import-raw height {}, {} imported, {} skipped, {:.1} blocks/s, \
+                 {}s elapsed",
+                progress.height,
+                progress.imported,
+                progress.skipped,
+                progress.blocks_per_second,
+                progress.elapsed.as_secs()
+            );
+        },
+    )
+    .map_err(|error| format!("import-raw failed: {error}"))?;
+    eprintln!(
+        "zephyrd-rs: import-raw done: {} blocks imported, {} already stored, {} durable \
+         commits, tip {} at height {}, proof of work {}",
+        report.imported,
+        report.skipped,
+        report.batches,
+        zephyr_node::to_hex(&report.tip.1),
+        report.tip.0,
+        if report.pow_checked {
+            "verified"
+        } else {
+            "NOT verified"
+        }
+    );
+    Ok(())
+}
+
+fn parse_import_options(args: impl Iterator<Item = String>) -> Result<ImportCli, String> {
+    let mut input = None;
+    let mut network = Network::Mainnet;
+    let mut data_dir = PathBuf::from(".zephyrd-rs");
+    let mut verify = false;
+    let mut trusted = false;
+    let mut batch_size = DEFAULT_BATCH_SIZE;
+    let mut fixed_difficulty = None;
+
+    let mut args = args;
+    while let Some(argument) = args.next() {
+        let (flag, inline) = match argument.split_once('=') {
+            Some((flag, value)) => (flag.to_owned(), Some(value.to_owned())),
+            None => (argument, None),
+        };
+        let mut value = || -> Result<String, String> {
+            inline
+                .clone()
+                .or_else(|| args.next())
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag.as_str() {
+            "--input" => input = Some(PathBuf::from(value()?)),
+            "--network" => {
+                let text = value()?;
+                network = Network::parse(&text).ok_or_else(|| format!("unknown network {text}"))?;
+            }
+            "--data-dir" => data_dir = PathBuf::from(value()?),
+            "--verify" => verify = true,
+            "--trusted-import" => trusted = true,
+            "--batch-size" => {
+                let text = value()?;
+                batch_size = text
+                    .parse()
+                    .ok()
+                    .filter(|size| *size > 0)
+                    .ok_or_else(|| format!("invalid batch size {text}"))?;
+            }
+            "--fixed-difficulty" => {
+                let text = value()?;
+                fixed_difficulty = Some(
+                    text.parse()
+                        .map_err(|_| format!("invalid fixed difficulty {text}"))?,
+                );
+            }
+            "--help" | "-h" => {
+                print_import_help();
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown import-raw flag {other}")),
+        }
+    }
+    if verify && trusted {
+        return Err("--verify and --trusted-import are mutually exclusive".to_owned());
+    }
+    Ok(ImportCli {
+        input: input.ok_or_else(|| "import-raw needs --input <blockchain.raw>".to_owned())?,
+        network,
+        data_dir,
+        mode: if trusted {
+            ImportMode::Trusted
+        } else {
+            ImportMode::Verify
+        },
+        batch_size,
+        fixed_difficulty,
+    })
+}
+
+fn print_import_help() {
+    println!(
+        "zephyrd-rs {} import-raw\n\
+         \n\
+         Import a blockchain.raw written by zephyr-blockchain-export into chain.redb.\n\
+         A rerun resumes after the last stored block.\n\
+         \n\
+         Usage: zephyrd-rs import-raw --input <path> [options]\n\
+         \n\
+         Options:\n\
+         \x20 --input <path>                                 blockchain.raw to import\n\
+         \x20 --network <mainnet|testnet|stagenet|fakechain>  Network of the file [mainnet]\n\
+         \x20 --data-dir <path>                              Chain database directory [.zephyrd-rs]\n\
+         \x20 --verify                                       Full consensus and PoW validation [default]\n\
+         \x20 --trusted-import                               Skip PoW and RingCT signatures (own export only)\n\
+         \x20 --batch-size <n>                               Blocks per durable commit [{DEFAULT_BATCH_SIZE}]\n\
+         \x20 --fixed-difficulty <n>                         Fixed difficulty, test networks only\n\
+         \x20 --help                                         Print this help",
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 /// Refuse option combinations that are only safe on test networks.
@@ -346,6 +532,7 @@ fn print_help() {
         "zephyrd-rs {}\n\
          \n\
          Usage: zephyrd-rs [options]\n\
+         \x20      zephyrd-rs import-raw --input <blockchain.raw> [options]\n\
          \n\
          Options:\n\
          \x20 --network <mainnet|testnet|stagenet|fakechain>  Network to run [mainnet]\n\
@@ -378,6 +565,38 @@ mod tests {
             assert!(check_policy(&test).is_ok(), "{network}");
         }
         assert!(check_policy(&options(&[]).unwrap()).is_ok());
+    }
+
+    fn import_options(args: &[&str]) -> Result<ImportCli, String> {
+        parse_import_options(args.iter().map(|arg| (*arg).to_owned()))
+    }
+
+    #[test]
+    fn import_raw_flags_parse_with_safe_defaults() {
+        let cli = import_options(&["--input", "chain.raw"]).unwrap();
+        assert_eq!(cli.input, PathBuf::from("chain.raw"));
+        assert_eq!(cli.network, Network::Mainnet);
+        assert_eq!(cli.mode, ImportMode::Verify);
+        assert_eq!(cli.batch_size, DEFAULT_BATCH_SIZE);
+        let cli = import_options(&[
+            "--input=x.raw",
+            "--network",
+            "testnet",
+            "--data-dir",
+            "d",
+            "--trusted-import",
+            "--batch-size",
+            "64",
+        ])
+        .unwrap();
+        assert_eq!(cli.network, Network::Testnet);
+        assert_eq!(cli.mode, ImportMode::Trusted);
+        assert_eq!(cli.batch_size, 64);
+        assert_eq!(cli.data_dir, PathBuf::from("d"));
+        assert!(import_options(&[]).is_err());
+        assert!(import_options(&["--input", "x", "--verify", "--trusted-import"]).is_err());
+        assert!(import_options(&["--input", "x", "--batch-size", "0"]).is_err());
+        assert!(import_options(&["--input", "x", "--bogus"]).is_err());
     }
 
     /// `get_info` reports `untrusted: false` only when real proof of work is

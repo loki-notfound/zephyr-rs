@@ -10,7 +10,9 @@
 // The `get_info` response has more than the default macro recursion budget.
 #![recursion_limit = "256"]
 
+pub mod bootstrap;
 pub mod difficulty;
+pub mod import;
 pub mod p2p;
 pub mod pow;
 pub mod rpc;

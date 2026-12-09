@@ -28,8 +28,9 @@
 //! dependency.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use redb::{Database, ReadableTable, ReadableTableMetadata, TableDefinition};
+use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zephyr_djed::CirculatingSupply;
@@ -79,6 +80,7 @@ const META_TIP_HASH: &str = "tip_hash";
 const META_RESERVE_INFO: &str = "reserve_info";
 const META_TX_COUNT: &str = "tx_count";
 const META_LEDGER_COMPLETE: &str = "ledger_complete";
+const META_IMPORT_CHECKPOINT: &str = "import_checkpoint";
 
 /// Errors returned by the node storage and RPC layer.
 #[derive(Debug, Error)]
@@ -442,6 +444,12 @@ pub struct ChainTip {
 pub struct NodeStore {
     database: Database,
     path: Option<std::path::PathBuf>,
+    /// When set, [`Self::commit_block`] commits with `Durability::None`:
+    /// the block is visible to every later read at once, but only reaches
+    /// the disk with the next durable commit ([`Self::flush_durable`]). A
+    /// crash in between rolls the file back to the last durable commit,
+    /// which is always a consistent chain prefix.
+    deferred_durability: AtomicBool,
 }
 
 impl NodeStore {
@@ -452,6 +460,7 @@ impl NodeStore {
         let store = Self {
             database,
             path: Some(path),
+            deferred_durability: AtomicBool::new(false),
         };
         store.ensure_tables()?;
         Ok(store)
@@ -466,6 +475,7 @@ impl NodeStore {
         let store = Self {
             database,
             path: None,
+            deferred_durability: AtomicBool::new(false),
         };
         store.ensure_tables()?;
         Ok(store)
@@ -564,7 +574,10 @@ impl NodeStore {
         let rows = ledger_rows(record);
         let previous_tip = self.tip()?;
         let previous_complete = self.ledger_complete()?;
-        let write = self.database.begin_write().map_err(storage)?;
+        let mut write = self.database.begin_write().map_err(storage)?;
+        if self.deferred_durability.load(Ordering::Acquire) {
+            write.set_durability(Durability::None);
+        }
         {
             let meta_table = write.open_table(HEIGHT_META).map_err(storage)?;
             if meta_table.get(record.height).map_err(storage)?.is_some() {
@@ -1449,6 +1462,43 @@ impl NodeStore {
             .as_ref()
             .and_then(|path| std::fs::metadata(path).ok())
             .map_or(0, |metadata| metadata.len())
+    }
+
+    /// Batch block commits for a bulk import.
+    ///
+    /// While enabled, every [`Self::commit_block`] is a non durable redb
+    /// commit: cheap, immediately visible to reads, and atomic, but only
+    /// persisted by the next [`Self::flush_durable`]. Disabling it does not
+    /// flush; call [`Self::flush_durable`] first.
+    pub fn set_deferred_durability(&self, deferred: bool) {
+        self.deferred_durability.store(deferred, Ordering::Release);
+    }
+
+    /// Durably persist every block committed so far, including the non
+    /// durable commits of a batch, in one fsynced redb commit.
+    ///
+    /// The commit records the current tip height as the import checkpoint,
+    /// so it always writes a page and never degenerates into an empty
+    /// transaction.
+    pub fn flush_durable(&self) -> Result<(), NodeError> {
+        let checkpoint = self.tip()?.map_or(0, |(height, _)| height);
+        let mut write = self.database.begin_write().map_err(storage)?;
+        write.set_durability(Durability::Immediate);
+        {
+            let mut table = write.open_table(META).map_err(storage)?;
+            table
+                .insert(META_IMPORT_CHECKPOINT, checkpoint.to_le_bytes().as_slice())
+                .map_err(storage)?;
+        }
+        write.commit().map_err(storage)?;
+        Ok(())
+    }
+
+    /// The tip height recorded by the last [`Self::flush_durable`].
+    pub fn import_checkpoint(&self) -> Result<Option<u64>, NodeError> {
+        Ok(self
+            .get_meta(META_IMPORT_CHECKPOINT)?
+            .and_then(|bytes| bytes.as_slice().try_into().ok().map(u64::from_le_bytes)))
     }
 
     fn set_meta(&self, key: &str, value: &[u8]) -> Result<(), NodeError> {
