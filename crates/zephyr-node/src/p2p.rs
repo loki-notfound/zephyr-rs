@@ -40,6 +40,7 @@ use thiserror::Error;
 use tokio_util::codec::{Decoder, Encoder};
 use zephyr_primitives::{Block, Network, Transaction};
 
+use crate::checkpoints::Checkpoints;
 use crate::difficulty::{
     difficulty_blocks_count, difficulty_window_start, next_block_version,
     next_difficulty_for_store, next_difficulty_for_window, weight_median, DIFFICULTY_BLOCKS_COUNT,
@@ -160,6 +161,9 @@ pub enum P2pError {
     /// The configured policy is not allowed on this network.
     #[error("policy error: {0}")]
     Policy(&'static str),
+    /// A reorganisation or block conflicts with a consensus checkpoint.
+    #[error("checkpoint violation: {0}")]
+    Checkpoint(String),
 }
 
 fn bucket_body_error(error: cuprate_epee_encoding::Error) -> BucketError {
@@ -1148,6 +1152,7 @@ pub struct LevinClient {
     local: ChainState,
     fixed_difficulty: Option<u64>,
     pow: Option<SharedPowVerifier>,
+    checkpoints: Checkpoints,
     local_peer_id: u64,
     read_deadline: Duration,
 }
@@ -1189,6 +1194,7 @@ impl LevinClient {
             local,
             fixed_difficulty: None,
             pow: None,
+            checkpoints: Checkpoints::for_network(network),
             local_peer_id: random_peer_id(),
             read_deadline,
         };
@@ -1213,6 +1219,15 @@ impl LevinClient {
     #[must_use]
     pub fn with_pow(mut self, pow: SharedPowVerifier) -> Self {
         self.pow = Some(pow);
+        self
+    }
+
+    /// Replace the consensus checkpoints (by default the hardcoded table of
+    /// the network). `zephyrd-rs` passes the table merged with the mainnet
+    /// `checkpoints.json`.
+    #[must_use]
+    pub fn with_checkpoints(mut self, checkpoints: Checkpoints) -> Self {
+        self.checkpoints = checkpoints;
         self
     }
 
@@ -1397,6 +1412,21 @@ impl LevinClient {
                 if chain.wide_difficulty() <= local.cumulative_difficulty {
                     // A lighter or equal fork: nothing to adopt.
                     break;
+                }
+                // `is_alternative_block_allowed`: the first replaced block
+                // must lie above the highest checkpoint the local chain has
+                // reached, so no amount of work rolls a checkpoint back.
+                if !self
+                    .checkpoints
+                    .is_alternative_block_allowed(local.height, ancestor_height + 1)
+                {
+                    return Err(P2pError::Checkpoint(format!(
+                        "refusing a reorganisation from height {} at or below checkpoint {}",
+                        ancestor_height + 1,
+                        self.checkpoints
+                            .highest_reached(local.height)
+                            .unwrap_or_default()
+                    )));
                 }
                 let (popped, committed) =
                     self.reorganize(store, ancestor_height, &wanted, local.cumulative_difficulty)?;
@@ -1605,6 +1635,9 @@ impl LevinClient {
                     "alternative block does not link to its predecessor".to_owned(),
                 ));
             }
+            if let Some(reason) = self.checkpoints.mismatch(height, expected) {
+                return Err(P2pError::Checkpoint(reason));
+            }
             let hf_version = if fixed_schedule {
                 fork_version_for_height(self.network, height)
             } else {
@@ -1677,6 +1710,7 @@ impl LevinClient {
             fixed_difficulty: self.fixed_difficulty,
             pow: self.pow.clone(),
             trusted_import: false,
+            checkpoints: self.checkpoints.clone(),
         };
         let record = committer.prepare(store, Some(expected), &entry.block, &entry.txs)?;
         store.commit_block(&record)?;
@@ -1753,6 +1787,9 @@ pub struct BlockCommitter {
     /// Skip the proof of work and RingCT cryptography of a trusted local
     /// bootstrap file.
     pub trusted_import: bool,
+    /// Consensus checkpoints every block must match. Checkpoints apply to a
+    /// trusted import as well.
+    pub checkpoints: Checkpoints,
 }
 
 impl core::fmt::Debug for BlockCommitter {
@@ -1762,6 +1799,7 @@ impl core::fmt::Debug for BlockCommitter {
             .field("fixed_difficulty", &self.fixed_difficulty)
             .field("pow", &self.pow.is_some())
             .field("trusted_import", &self.trusted_import)
+            .field("checkpoints", &self.checkpoints.len())
             .finish()
     }
 }
@@ -1876,6 +1914,7 @@ impl BlockCommitter {
         let mut config = ValidatorConfig::for_network(self.network);
         config.fixed_difficulty = Some(difficulty);
         config.trusted_import = self.trusted_import;
+        config.checkpoints = self.checkpoints.clone();
         if schedule(self.network).forks.is_empty() {
             // Only a network without a static schedule (fakechain) takes its
             // hard fork version from the block itself (`ZR-25`).

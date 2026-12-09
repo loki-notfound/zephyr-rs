@@ -11,6 +11,7 @@
 #![recursion_limit = "256"]
 
 pub mod bootstrap;
+pub mod checkpoints;
 pub mod difficulty;
 pub mod import;
 pub mod p2p;
@@ -19,6 +20,7 @@ pub mod rpc;
 pub mod storage;
 pub mod validator;
 
+pub use checkpoints::{CheckpointError, Checkpoints};
 pub use rpc::{error_code, spawn, HttpRequest, RpcContext, RpcError, RpcServer};
 pub use storage::{
     from_hex, to_hex, BlockRecord, ChainTip, Hash32, HeightMeta, NodeError, NodeStore, OutputEntry,

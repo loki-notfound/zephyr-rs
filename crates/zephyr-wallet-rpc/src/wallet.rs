@@ -23,6 +23,7 @@ use zephyr_wallet::{
     TransferRecord, TransferRequest, TxBuilder, WalletError, WalletScanner, WalletStore,
     DEFAULT_RING_SIZE,
 };
+use zephyr_wallet::{verify_pricing_history, verify_pricing_record};
 
 use crate::daemon::{
     BlocksResponse, DaemonError, DaemonInfo, DaemonTransaction, FeeEstimate, OutputDistribution,
@@ -240,6 +241,11 @@ fn wallet_error(error: &WalletError) -> ServiceError {
     ServiceError::new(codes::UNKNOWN_ERROR, error.to_string())
 }
 
+/// A daemon pricing record that failed oracle verification (`Z4`).
+fn untrusted_pricing(error: &WalletError) -> ServiceError {
+    ServiceError::new(codes::GENERIC_TRANSFER_ERROR, error.to_string())
+}
+
 /// Incoming totals per (asset, subaddress): sum and individual amounts.
 type IncomingTotals = BTreeMap<(Asset, (u32, u32)), (u64, Vec<u64>)>;
 
@@ -323,6 +329,10 @@ pub struct WalletService {
     pub restricted: bool,
     /// Highest per-byte fee accepted from the daemon's fee estimate.
     pub max_fee_per_byte: u64,
+    /// PEM oracle public key that daemon pricing records must verify
+    /// against (`Z4`). Pinned to the network configuration on open; only a
+    /// private devnet with its own oracle replaces it.
+    pub oracle_public_key: String,
 }
 
 /// Adapter from [`Daemon`] to the builder's [`OutputSource`].
@@ -379,13 +389,50 @@ fn hex32(value: &str) -> Option<[u8; 32]> {
 }
 
 impl WalletService {
-    /// Open (or create) the wallet file at `path`.
-    pub fn open(
+    /// Open (or create) a **plaintext** wallet file at `path`. Production
+    /// wallets use [`Self::open_encrypted`]; the binary only takes this path
+    /// with `--allow-plaintext-wallet`.
+    pub fn open_plaintext(
         keys: WalletKeys,
         path: PathBuf,
         daemon: Box<dyn Daemon>,
     ) -> Result<Self, ServiceError> {
         let store = WalletStore::open(path).map_err(|error| wallet_error(&error))?;
+        Self::open_store(keys, store, daemon)
+    }
+
+    /// Open (or create) a wallet file at `path` sealed with `passphrase`
+    /// (`Z3`). A legacy plaintext file is sealed by the next store.
+    pub fn open_encrypted(
+        keys: WalletKeys,
+        path: PathBuf,
+        passphrase: &[u8],
+        daemon: Box<dyn Daemon>,
+    ) -> Result<Self, ServiceError> {
+        let store =
+            WalletStore::open_encrypted(path, passphrase).map_err(|error| wallet_error(&error))?;
+        Self::open_store(keys, store, daemon)
+    }
+
+    /// Whether the wallet file is sealed on every store.
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.store.is_encrypted()
+    }
+
+    /// Whether the wallet was opened from a legacy plaintext file that the
+    /// next store seals.
+    #[must_use]
+    pub const fn migrated_from_plaintext(&self) -> bool {
+        self.store.migrated_from_plaintext()
+    }
+
+    /// Open the wallet around an already opened [`WalletStore`].
+    pub fn open_store(
+        keys: WalletKeys,
+        store: WalletStore,
+        daemon: Box<dyn Daemon>,
+    ) -> Result<Self, ServiceError> {
         let mut state: ServiceState = if store.metadata().is_null() {
             ServiceState::default()
         } else {
@@ -406,6 +453,7 @@ impl WalletService {
             ));
         }
         let scanner = Self::build_scanner(&keys, &state);
+        let oracle_public_key = keys.network.config().oracle_public_key.to_owned();
         Ok(Self {
             keys,
             scanner,
@@ -414,6 +462,7 @@ impl WalletService {
             daemon,
             restricted: false,
             max_fee_per_byte: DEFAULT_MAX_FEE_PER_BYTE,
+            oracle_public_key,
         })
     }
 
@@ -1217,7 +1266,15 @@ impl WalletService {
             None
         } else {
             let pricing_record_height = self.height().saturating_sub(1);
-            let (pricing_record, _) = self.daemon.pricing_record(pricing_record_height)?;
+            let (pricing_record, record_hf) = self.daemon.pricing_record(pricing_record_height)?;
+            // `Z4`: never compute a conversion from rates the oracle did not
+            // sign. The record is checked with the hard fork of its block,
+            // the history with every Djed era version up to the newest one.
+            verify_pricing_record(&pricing_record, record_hf, &self.oracle_public_key)
+                .map_err(|error| untrusted_pricing(&error))?;
+            let history = self.daemon.pricing_record_history()?;
+            verify_pricing_history(&history, hf_version.max(record_hf), &self.oracle_public_key)
+                .map_err(|error| untrusted_pricing(&error))?;
             let pairs = self.daemon.circulating_supply()?;
             let refs: Vec<(&str, u64)> = pairs
                 .iter()
@@ -1227,7 +1284,7 @@ impl WalletService {
                 pricing_record,
                 pricing_record_height,
                 supply: Some(CirculatingSupply::from_pairs(&refs)),
-                history: self.daemon.pricing_record_history()?,
+                history,
             })
         };
         Ok(TransferRequest {

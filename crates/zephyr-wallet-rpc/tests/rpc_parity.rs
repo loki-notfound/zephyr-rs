@@ -49,20 +49,18 @@ fn secret(seed: u64) -> SecretKey {
     SecretKey(bytes)
 }
 
+/// Key that signed the captured devnet pricing records
+/// (`vectors/devnet_blocks.json`). The mock daemon serves a genuine signed
+/// record, so the wallet's oracle verification (`Z4`) runs for real.
+const DEVNET_ORACLE_PUBLIC_KEY: &str = "-----BEGIN PUBLIC KEY-----\n\
+MFwwDQYJKoZIhvcNAQEBBQADSwAwSAJBAMeemxHwMpvZktW4KHkFrWwjqCsVlQYF\n\
+T2zWK4n7mICZY3MhS+mFPVXWq1NdpTVZBpcisaBL557eBWBzNMkDT5kCAwEAAQ==\n\
+-----END PUBLIC KEY-----\n";
+
+/// The devnet pricing record of block 632324 (hard fork 11).
 fn pricing_record() -> PricingRecord {
-    PricingRecord {
-        spot: 2_500_000_000_000,
-        moving_average: 2_400_000_000_000,
-        stable: 400_000_000_000,
-        stable_ma: 410_000_000_000,
-        reserve: 1_300_000_000_000,
-        reserve_ma: 1_250_000_000_000,
-        reserve_ratio: 5_000_000_000_000,
-        reserve_ratio_ma: 5_000_000_000_000,
-        yield_price: 1_050_000_000_000,
-        timestamp: 1_700_000_000,
-        signature: [0_u8; 64],
-    }
+    const RECORD_632324: &str = "005d2e2c1100000070589f8a12000000502755c8540c000030091f16720b0000a075e7f485000000809df16788000000a08598e46c040000a0efec2fc7040000a014cbf7e5010000f0a1146b000000002b5d832a7b65593ebf9257c3b0c3005c841b01e4a6607a2578dd9cea35e8c10e7f1fe3da59f9efaff9f20364ef9d4300150b44ad559a5b21d624bbe7b83e2565";
+    PricingRecord::from_bytes_exact(&from_hex(RECORD_632324).unwrap(), HF).unwrap()
 }
 
 #[derive(Clone, Copy)]
@@ -105,6 +103,8 @@ struct Chain {
     dropped: HashSet<String>,
     tamper: Tamper,
     fees: Option<FeeEstimate>,
+    /// Serve a pricing record whose spot rate was inflated after signing.
+    forge_pricing: bool,
 }
 
 impl Chain {
@@ -118,6 +118,7 @@ impl Chain {
             relayed: Vec::new(),
             dropped: HashSet::new(),
             tamper: Tamper::None,
+            forge_pricing: false,
             fees: None,
         };
         for (ordinal, asset) in Asset::ALL.iter().enumerate() {
@@ -409,12 +410,17 @@ impl Daemon for MockDaemon {
             .collect())
     }
     fn pricing_record(&self, _height: u64) -> Result<(PricingRecord, u8), DaemonError> {
-        Ok((pricing_record(), HF))
+        let mut record = pricing_record();
+        if self.0.lock().unwrap().forge_pricing {
+            record.spot *= 2;
+        }
+        Ok((record, HF))
     }
     fn circulating_supply(&self) -> Result<Vec<(String, u64)>, DaemonError> {
         Ok(vec![
+            // Reserve ratio about 7.4 at the devnet spot price.
             ("DJED".to_owned(), 10_000_000 * COIN),
-            ("ZSD".to_owned(), 1_000_000 * COIN),
+            ("ZSD".to_owned(), 100_000 * COIN),
             ("ZRS".to_owned(), 1_000_000 * COIN),
         ])
     }
@@ -529,12 +535,13 @@ impl Harness {
         let dir =
             std::env::temp_dir().join(format!("zephyr-wallet-rpc-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let wallet = WalletService::open(
+        let mut wallet = WalletService::open_plaintext(
             keys,
             dir.join("wallet.json"),
             Box::new(MockDaemon(Arc::clone(&chain))),
         )
         .unwrap();
+        wallet.oracle_public_key = DEVNET_ORACLE_PUBLIC_KEY.to_owned();
         Self {
             state: RpcState {
                 wallet: Mutex::new(Some(wallet)),
@@ -916,7 +923,7 @@ fn schemas_match_cxx_and_transfers_verify() {
     harness.ok("store", json!({}));
     assert!(harness.dir.join("wallet.json").exists());
     let keys = keys_from_secrets(Network::Mainnet, secret(1), secret(2));
-    let reopened = WalletService::open(
+    let reopened = WalletService::open_plaintext(
         keys,
         harness.dir.join("wallet.json"),
         Box::new(MockDaemon(Arc::clone(&harness.chain))),
@@ -1350,7 +1357,7 @@ fn zeph_rs_14_tx_keys_persist_and_dropped_spends_expire() {
     assert_eq!(harness.zph_balance(), 0);
 
     // Simulated crash: reopen from disk without ever calling `store`.
-    let reopened = WalletService::open(
+    let reopened = WalletService::open_plaintext(
         keys_from_secrets(Network::Mainnet, secret(1), secret(2)),
         harness.dir.join("wallet.json"),
         Box::new(MockDaemon(Arc::clone(&harness.chain))),
@@ -1472,4 +1479,35 @@ fn zeph_rs_18_check_tx_key_rejects_non_canonical_keys() {
         json!({"txid": "11".repeat(32), "tx_key": "ff".repeat(32), "address": stranger().encode()}),
     );
     assert_eq!(response["error"]["code"], -25, "{response}");
+}
+
+/// `Z4`: a mock daemon that inflates the signed spot rate of its pricing
+/// record is caught by the oracle signature check before the wallet builds
+/// a conversion; the genuine record converts.
+#[test]
+fn z4_forged_pricing_record_from_the_daemon_is_rejected() {
+    let harness = Harness::new("forged-pricing");
+    harness.ok("refresh", json!({}));
+    let recipient = keys_from_secrets(Network::Mainnet, secret(51), secret(52));
+    let recipient_address = Address {
+        network: Network::Mainnet,
+        kind: AddressKind::Standard,
+        spend: recipient.spend_public,
+        view: public_key_from_secret(&recipient.view_secret),
+        payment_id: None,
+    };
+    let request = json!({
+        "destinations": [{"amount": COIN, "address": recipient_address.encode()}],
+        "source_asset": "ZSD",
+        "destination_asset": "ZYS",
+        "do_not_relay": true,
+    });
+    harness.chain.lock().unwrap().forge_pricing = true;
+    let forged = harness.call("transfer", request.clone());
+    let message = forged["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("oracle signature"), "{forged}");
+    assert!(harness.chain.lock().unwrap().relayed.is_empty());
+
+    harness.chain.lock().unwrap().forge_pricing = false;
+    harness.ok("transfer", request);
 }

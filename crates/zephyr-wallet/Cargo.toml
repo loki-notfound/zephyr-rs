@@ -13,6 +13,8 @@ default = ["std"]
 std = ["zephyr-crypto/std", "zephyr-djed/std", "zephyr-oracle/std", "zephyr-primitives/std"]
 
 [dependencies]
+argon2.workspace = true
+chacha20poly1305.workspace = true
 rand_core.workspace = true
 rand_distr.workspace = true
 serde.workspace = true

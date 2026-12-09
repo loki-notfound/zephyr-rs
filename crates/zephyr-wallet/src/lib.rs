@@ -13,6 +13,7 @@ mod scanner;
 mod store;
 mod transaction;
 pub mod tx_builder;
+pub mod vault;
 
 pub use history::{TransferDestination, TransferKind, TransferRecord};
 pub use ledger::{
@@ -22,12 +23,13 @@ pub use ledger::{
 };
 pub use proofs::check_tx_key;
 pub use scanner::{Subaddress, WalletScanner};
-pub use store::WalletStore;
+pub use store::{write_private_file, WalletStore};
 pub use transaction::{OwnedOutput, ScannableOutput, ScannableTransaction};
 pub use tx_builder::{
-    construct_transaction, verify_transaction, BuildRequest, BuiltTransaction, ConversionContext,
-    DecoySelector, Destination, FeeParams, GammaPicker, InputSource, OutputSource, Ring,
-    RingMember, TransferRequest, TxBuilder, DEFAULT_RING_SIZE,
+    construct_transaction, verify_pricing_history, verify_pricing_record, verify_transaction,
+    BuildRequest, BuiltTransaction, ConversionContext, DecoySelector, Destination, FeeParams,
+    GammaPicker, InputSource, OutputSource, Ring, RingMember, TransferRequest, TxBuilder,
+    DEFAULT_RING_SIZE,
 };
 pub use zephyr_crypto::AddressKind;
 
@@ -90,4 +92,17 @@ pub enum WalletError {
     /// Transaction construction failed.
     #[error("transaction construction failed: {0}")]
     TxBuilder(String),
+    /// A sealed wallet file is malformed or uses unsupported parameters.
+    #[error("sealed wallet file: {0}")]
+    Sealed(String),
+    /// A sealed wallet file did not authenticate: the passphrase is wrong or
+    /// the file was modified.
+    #[error("wallet file decryption failed: wrong password or tampered file")]
+    DecryptionFailed,
+    /// The wallet file is encrypted and no passphrase was supplied.
+    #[error("wallet file is encrypted; a password is required")]
+    PassphraseRequired,
+    /// A daemon supplied pricing record failed oracle verification.
+    #[error("untrusted pricing record: {0}")]
+    UntrustedPricingRecord(String),
 }

@@ -33,6 +33,7 @@ use thiserror::Error;
 use zephyr_primitives::{Network, TxIn};
 
 use crate::bootstrap::{BlockPackage, BootstrapError, BootstrapReader};
+use crate::checkpoints::Checkpoints;
 use crate::p2p::{BlockCommitter, P2pError};
 use crate::storage::{to_hex, Hash32, NodeError, NodeStore};
 use crate::validator::SharedPowVerifier;
@@ -67,6 +68,9 @@ pub struct ImportOptions {
     pub pow: Option<SharedPowVerifier>,
     /// Minimum time between progress callbacks.
     pub progress_interval: Duration,
+    /// Consensus checkpoints every imported block must match, in both
+    /// modes. [`Self::new`] loads the hardcoded table of the network.
+    pub checkpoints: Checkpoints,
 }
 
 impl core::fmt::Debug for ImportOptions {
@@ -78,6 +82,7 @@ impl core::fmt::Debug for ImportOptions {
             .field("fixed_difficulty", &self.fixed_difficulty)
             .field("pow", &self.pow.is_some())
             .field("progress_interval", &self.progress_interval)
+            .field("checkpoints", &self.checkpoints.len())
             .finish()
     }
 }
@@ -93,6 +98,7 @@ impl ImportOptions {
             fixed_difficulty: None,
             pow: None,
             progress_interval: Duration::from_secs(10),
+            checkpoints: Checkpoints::for_network(network),
         }
     }
 }
@@ -225,6 +231,7 @@ pub fn import_raw(
         fixed_difficulty: options.fixed_difficulty,
         pow: if verify { options.pow.clone() } else { None },
         trusted_import: !verify,
+        checkpoints: options.checkpoints.clone(),
     };
 
     store.set_deferred_durability(true);

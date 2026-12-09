@@ -1,6 +1,7 @@
-//! Prompt 08a regressions for the `zephyr-wallet-rpc` binary: signal driven
-//! shutdown with a durable wallet store, the RPC login file, and the
-//! external bind confirmation.
+//! Prompt 08a and round 2 (`Z3`, `Z5`) regressions for the
+//! `zephyr-wallet-rpc` binary: signal driven shutdown with a durable,
+//! encrypted wallet store, the RPC login file and environment variable, the
+//! literal loopback check, and the external bind confirmation.
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Read, Write};
@@ -11,7 +12,26 @@ use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use zephyr_wallet::vault::{self, FilePurpose, KdfParams};
+
 const BIN: &str = env!("CARGO_BIN_EXE_zephyr-wallet-rpc");
+const PASSWORD: &str = "binary-test-password";
+/// Secret environment variables the binary reads; cleared for every run so
+/// the developer's own environment cannot leak into a test.
+const SECRET_ENVS: [&str; 5] = [
+    "ZEPHYR_RPC_LOGIN",
+    "ZEPHYR_WALLET_RPC_LOGIN",
+    "ZEPHYR_WALLET_PASSWORD",
+    "ZEPHYR_WALLET_SPEND_KEY",
+    "ZEPHYR_WALLET_VIEW_KEY",
+];
+/// Cheap key derivation for the sealed test keys file; the header records
+/// the parameters, so the binary opens it quickly.
+const FAST: KdfParams = KdfParams {
+    memory_kib: 256,
+    iterations: 1,
+    parallelism: 1,
+};
 
 struct Scratch(PathBuf);
 
@@ -33,14 +53,32 @@ impl Scratch {
         path
     }
 
-    fn keys(&self) -> PathBuf {
+    fn keys_json() -> String {
         let spend = format!("{}{}", "11".repeat(31), "00");
         let view = format!("{}{}", "22".repeat(31), "00");
-        self.private_file(
-            "keys.json",
-            &format!(r#"{{"spend_secret_key":"{spend}","view_secret_key":"{view}"}}"#),
-            0o600,
+        format!(r#"{{"spend_secret_key":"{spend}","view_secret_key":"{view}"}}"#)
+    }
+
+    fn plaintext_keys(&self) -> PathBuf {
+        self.private_file("plain-keys.json", &Self::keys_json(), 0o600)
+    }
+
+    /// A keys file sealed with [`PASSWORD`].
+    fn keys(&self) -> PathBuf {
+        let path = self.0.join("keys.json");
+        let sealed = vault::seal(
+            Self::keys_json().as_bytes(),
+            PASSWORD.as_bytes(),
+            FilePurpose::WalletKeys,
+            FAST,
         )
+        .unwrap();
+        zephyr_wallet::write_private_file(&path, &sealed).unwrap();
+        path
+    }
+
+    fn password(&self) -> PathBuf {
+        self.private_file("password", &format!("{PASSWORD}\n"), 0o600)
     }
 }
 
@@ -64,6 +102,8 @@ fn base_args(scratch: &Scratch, port: u16) -> Vec<String> {
         scratch.0.join("wallet.json").display().to_string(),
         "--keys-file".to_owned(),
         scratch.keys().display().to_string(),
+        "--password-file".to_owned(),
+        scratch.password().display().to_string(),
         "--rpc-bind-port".to_owned(),
         port.to_string(),
         "--daemon-address".to_owned(),
@@ -73,13 +113,22 @@ fn base_args(scratch: &Scratch, port: u16) -> Vec<String> {
     ]
 }
 
+fn command(args: &[String]) -> Command {
+    let mut command = Command::new(BIN);
+    command.args(args).stdin(Stdio::null());
+    for name in SECRET_ENVS {
+        command.env_remove(name);
+    }
+    command
+}
+
 /// Run to completion and return (exit code, stderr).
 fn run(args: &[String]) -> (Option<i32>, String) {
-    let output = Command::new(BIN)
-        .args(args)
-        .env_remove("ZEPHYR_WALLET_RPC_LOGIN")
-        .output()
-        .unwrap();
+    run_command(command(args))
+}
+
+fn run_command(mut command: Command) -> (Option<i32>, String) {
+    let output = command.output().unwrap();
     (
         output.status.code(),
         String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -88,12 +137,11 @@ fn run(args: &[String]) -> (Option<i32>, String) {
 
 /// Start the server and wait for its listening line.
 fn start(args: &[String]) -> Child {
-    let mut child = Command::new(BIN)
-        .args(args)
-        .env_remove("ZEPHYR_WALLET_RPC_LOGIN")
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    start_command(command(args))
+}
+
+fn start_command(mut command: Command) -> Child {
+    let mut child = command.stderr(Stdio::piped()).spawn().unwrap();
     let stderr = child.stderr.take().unwrap();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
@@ -165,6 +213,77 @@ fn zeph_rs_14_sigterm_stores_the_wallet_and_login_file_enables_auth() {
     assert!(status.success(), "{status:?}");
     assert!(wallet.exists(), "wallet stored on shutdown");
     assert_eq!(mode(&wallet), 0o600);
+    // `Z3`: the stored wallet is sealed, never plaintext JSON.
+    let bytes = std::fs::read(&wallet).unwrap();
+    assert!(vault::is_sealed(&bytes));
+    vault::unseal(&bytes, PASSWORD.as_bytes(), FilePurpose::WalletState).unwrap();
+    assert!(vault::unseal(&bytes, b"wrong", FilePurpose::WalletState).is_err());
+}
+
+/// `Z3`: without a password source the binary refuses to create a wallet,
+/// and a plaintext keys file is refused unless `--allow-plaintext-wallet`
+/// is given.
+#[test]
+fn z3_plaintext_wallets_need_an_explicit_opt_in() {
+    let scratch = Scratch::new("plaintext");
+    let port = free_port();
+    let without_password: Vec<String> = base_args(&scratch, port)
+        .into_iter()
+        .scan(false, |skip, arg| {
+            let keep = !*skip && arg != "--password-file";
+            *skip = arg == "--password-file";
+            Some(keep.then_some(arg))
+        })
+        .flatten()
+        .chain(["--disable-rpc-login".to_owned()])
+        .collect();
+    let (code, stderr) = run(&without_password);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("no wallet password"), "{stderr}");
+    assert!(!scratch.0.join("wallet.json").exists());
+
+    let mut plaintext_keys = base_args(&scratch, port);
+    let keys_at = plaintext_keys
+        .iter()
+        .position(|arg| arg == "--keys-file")
+        .unwrap();
+    plaintext_keys[keys_at + 1] = scratch.plaintext_keys().display().to_string();
+    plaintext_keys.push("--disable-rpc-login".to_owned());
+    let (code, stderr) = run(&plaintext_keys);
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("--encrypt-keys-file"), "{stderr}");
+
+    // The explicit development opt-in still starts.
+    plaintext_keys.push("--allow-plaintext-wallet".to_owned());
+    let mut child = start(&plaintext_keys);
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `Z5`: `ZEPHYR_RPC_LOGIN` enables Digest auth without any argv secret, and
+/// `localhost` is refused as a bind address instead of being resolved.
+#[test]
+fn z5_login_environment_and_literal_loopback_bind() {
+    let scratch = Scratch::new("z5");
+    let port = free_port();
+    let mut command = command(&base_args(&scratch, port));
+    command.env("ZEPHYR_RPC_LOGIN", "envuser:envpass");
+    let mut child = start_command(command);
+    let response = post(port);
+    assert!(response.starts_with("HTTP/1.1 401"), "{response}");
+    assert!(response.contains("WWW-Authenticate: Digest"));
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let mut args = base_args(&scratch, free_port());
+    args.extend([
+        "--disable-rpc-login".to_owned(),
+        "--rpc-bind-ip".to_owned(),
+        "localhost".to_owned(),
+    ]);
+    let (code, stderr) = run(&args);
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stderr.contains("literal IP"), "{stderr}");
 }
 
 /// `ZEPH-RS-15` / `ZR-20`: a non-loopback bind needs

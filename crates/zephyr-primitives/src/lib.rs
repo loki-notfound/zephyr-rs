@@ -12,6 +12,7 @@ extern crate alloc;
 
 pub mod amount;
 pub mod asset;
+pub mod checkpoints;
 pub mod codec;
 pub mod hardforks;
 pub mod hash;
@@ -23,6 +24,7 @@ pub mod varint;
 
 pub use amount::{AtomicAmount, COIN, DISPLAY_DECIMAL_POINT};
 pub use asset::Asset;
+pub use checkpoints::{checkpoints_for, JSON_HASH_FILE_NAME, MAINNET_CHECKPOINTS};
 pub use codec::{CodecError, Reader, Writer};
 pub use hardforks::{
     fork_height_for_version, fork_version_for_height, HardFork, HardForkSchedule,

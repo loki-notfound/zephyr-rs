@@ -9,7 +9,12 @@ authors.workspace = true
 description = "Pure Rust Zephyr node storage, consensus replay, and restricted JSON-RPC surface"
 
 [features]
-default = ["std"]
+# RandomX proof of work is on by default (`Z2`): a default `zephyrd-rs`
+# verifies the proof of work of every synced block. Build with
+# `--no-default-features --features std` for a pure Rust node without C++;
+# such a build refuses to run mainnet unless `--allow-untrusted-no-pow` is
+# given.
+default = ["std", "randomx"]
 std = [
     "zephyr-crypto/std",
     "zephyr-djed/std",

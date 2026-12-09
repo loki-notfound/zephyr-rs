@@ -399,3 +399,94 @@ fn zeph_rs_22_unexpected_messages_are_described_briefly() {
     assert_eq!(text, "object response with 50 blocks");
     assert!(text.len() < 64);
 }
+
+fn checkpoints(points: &[(u64, Hash32)]) -> zephyr_node::Checkpoints {
+    let mut checkpoints = zephyr_node::Checkpoints::none();
+    for (height, id) in points {
+        checkpoints.add(*height, &zephyr_node::to_hex(id)).unwrap();
+    }
+    checkpoints
+}
+
+/// `Z6` (a): a synced block at a checkpoint height must carry the pinned
+/// id. A wrong block is rejected before it is committed, and the matching
+/// block is accepted.
+#[test]
+fn z6_wrong_block_at_a_checkpoint_height_is_rejected() {
+    let (store, genesis) = seeded_store();
+    let blocks = fork(genesis, 0, 3, 1, None);
+    let address = spawn_peer(chain_of(genesis, &blocks), 4);
+    let error = client(&store, &address)
+        .with_checkpoints(checkpoints(&[(2, [0x5a; 32])]))
+        .sync(&store, usize::MAX)
+        .unwrap_err();
+    match &error {
+        P2pError::InvalidBlock { height: 2, reason } => {
+            assert!(reason.contains("checkpoint"), "{reason}");
+        }
+        other => panic!("{other}"),
+    }
+    assert_eq!(store.tip().unwrap(), Some((1, blocks[0].id())));
+
+    let address = spawn_peer(chain_of(genesis, &blocks), 4);
+    let report = client(&store, &address)
+        .with_checkpoints(checkpoints(&[(2, blocks[1].id())]))
+        .sync(&store, usize::MAX)
+        .unwrap();
+    assert_eq!(report.blocks_committed, 2);
+    assert_eq!(store.tip().unwrap(), Some((3, blocks[2].id())));
+}
+
+/// `Z6` (b): a heavier fork that would replace a block at or below a
+/// checkpoint the local chain has reached is refused before any block is
+/// popped, as `is_alternative_block_allowed` refuses it in C++. A fork whose
+/// first replaced block lies above the checkpoint is still adopted.
+#[test]
+fn z6_reorganisation_past_a_stored_checkpoint_is_refused() {
+    let (store, genesis) = seeded_store();
+    let local = fork(genesis, 0, 3, 1, None);
+    let address = spawn_peer(chain_of(genesis, &local), 4);
+    client(&store, &address).sync(&store, usize::MAX).unwrap();
+    let pinned = checkpoints(&[(2, local[1].id())]);
+
+    // Forks from genesis and from height 1 would replace the checkpoint.
+    for (ancestor_height, salt) in [(0_u64, 2_u8), (1, 3)] {
+        let ancestor = if ancestor_height == 0 {
+            genesis
+        } else {
+            local[0].id()
+        };
+        let heavier = fork(ancestor, ancestor_height, 5, salt, None);
+        let mut chain = chain_of(genesis, &local[..ancestor_height as usize]);
+        chain.extend(
+            heavier
+                .iter()
+                .map(|block| (block.id(), Some(block.clone()))),
+        );
+        let address = spawn_peer(chain, 20);
+        let error = client(&store, &address)
+            .with_checkpoints(pinned.clone())
+            .sync(&store, usize::MAX)
+            .unwrap_err();
+        assert!(matches!(error, P2pError::Checkpoint(_)), "{error}");
+        assert_eq!(store.tip().unwrap(), Some((3, local[2].id())));
+        assert_eq!(store.height_of_hash(&local[1].id()).unwrap(), Some(2));
+    }
+
+    // A heavier fork from the checkpoint block itself keeps the checkpoint.
+    let heavier = fork(local[1].id(), 2, 3, 4, None);
+    let mut chain = chain_of(genesis, &local[..2]);
+    chain.extend(
+        heavier
+            .iter()
+            .map(|block| (block.id(), Some(block.clone()))),
+    );
+    let address = spawn_peer(chain, 6);
+    let report = client(&store, &address)
+        .with_checkpoints(pinned)
+        .sync(&store, usize::MAX)
+        .unwrap();
+    assert_eq!(report.blocks_popped, 1);
+    assert_eq!(store.tip().unwrap(), Some((5, heavier[2].id())));
+    assert_eq!(store.get_block_hash(2).unwrap(), local[1].id());
+}

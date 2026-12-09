@@ -28,9 +28,10 @@ A guide for AI agents and contributors. zephyr-rs is a clean-room Rust implement
 
 ## RandomX isolation
 
-- `zephyr-pow` wraps RandomX (`Cuprate/randomx-rs`) and builds only with `--features randomx`. It needs CMake and a C++ compiler.
-- A default node build skips PoW checks, and `get_info` reports `untrusted: true`.
-- With `randomx`, blocks and reorg candidates are checked in light mode (256 MiB per seed), and `get_info` reports `untrusted: false`.
+- `zephyr-pow` wraps RandomX (`Cuprate/randomx-rs`). It needs CMake and a C++ compiler.
+- `randomx` is a default feature of `zephyr-node`. Blocks and reorg candidates are checked in light mode (256 MiB per seed), and `get_info` reports `untrusted: false`.
+- The workspace dependency on `zephyr-node` sets `default-features = false`, so library users such as `zephyr-diff-oracle` stay pure Rust.
+- A `--no-default-features` node skips PoW checks, reports `untrusted: true`, and refuses mainnet unless `--allow-untrusted-no-pow` is passed.
 
 ## Verification
 
@@ -39,11 +40,11 @@ Run all of these before you propose a change:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo clippy -p zephyr-node --all-targets --features randomx -- -D warnings
+cargo clippy -p zephyr-node --no-default-features --all-targets -- -D warnings
 cargo test --workspace
+cargo test -p zephyr-node --no-default-features
 cargo test -p zephyr-pow
-cargo test -p zephyr-node --features randomx
-cargo build --release -p zephyr-node --features randomx
+cargo build --release -p zephyr-node
 ```
 
 ## Parity and vectors
@@ -56,4 +57,5 @@ cargo build --release -p zephyr-node --features randomx
 
 - The wallet RPC turns on Digest auth by default. Do not weaken that default.
 - The consensus verifier must check every transaction before relay.
-- Only the owner may read the wallet keys file.
+- Only the owner may read the wallet keys file. Wallet keys and state files are encrypted at rest by default; do not weaken that default.
+- Never add checkpoints that were not read from the reference source or recomputed from it.

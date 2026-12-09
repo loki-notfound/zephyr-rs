@@ -5,6 +5,11 @@
 //! temporary file created with `O_EXCL` beside the destination, then renamed
 //! into place and made durable with a directory `fsync`. Symbolic links are
 //! refused for the wallet path itself.
+//!
+//! [`WalletStore::open_encrypted`] seals the file with a passphrase
+//! ([`crate::vault`], `Z3`); this is what `zephyr-wallet-rpc` uses by
+//! default. [`WalletStore::open`] reads and writes plaintext JSON and is
+//! kept for tests and explicitly opted in development wallets.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::ledger::BalanceTracker;
+use crate::vault::{self, FilePurpose, KdfParams, SealingKey};
 use crate::WalletError;
 
 const WALLET_FORMAT_VERSION: u32 = 1;
@@ -33,20 +39,33 @@ pub struct WalletStore {
     path: PathBuf,
     tracker: BalanceTracker,
     metadata: serde_json::Value,
+    /// Present for an encrypted wallet: every store seals the file.
+    sealing: Option<SealingKey>,
+    /// Whether an encrypted open found a legacy plaintext file.
+    migrated: bool,
+}
+
+fn parse_wallet_file(bytes: &[u8]) -> Result<(BalanceTracker, serde_json::Value), WalletError> {
+    let file: WalletFile = serde_json::from_slice(bytes)?;
+    if file.version != WALLET_FORMAT_VERSION {
+        return Err(WalletError::UnsupportedWalletVersion(file.version));
+    }
+    Ok((file.tracker, file.metadata))
 }
 
 impl WalletStore {
-    /// Open an existing wallet file, or initialize an empty ledger.
+    /// Open an existing plaintext wallet file, or initialize an empty
+    /// ledger that [`Self::store`] writes as plaintext JSON. An encrypted
+    /// file is refused with [`WalletError::PassphraseRequired`].
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, WalletError> {
         let path = path.into();
         refuse_symlink(&path)?;
         let (tracker, metadata) = if path.exists() {
             let bytes = Zeroizing::new(fs::read(&path)?);
-            let file: WalletFile = serde_json::from_slice(&bytes)?;
-            if file.version != WALLET_FORMAT_VERSION {
-                return Err(WalletError::UnsupportedWalletVersion(file.version));
+            if vault::is_sealed(&bytes) {
+                return Err(WalletError::PassphraseRequired);
             }
-            (file.tracker, file.metadata)
+            parse_wallet_file(&bytes)?
         } else {
             (BalanceTracker::new(), serde_json::Value::Null)
         };
@@ -54,17 +73,89 @@ impl WalletStore {
             path,
             tracker,
             metadata,
+            sealing: None,
+            migrated: false,
         })
     }
 
-    /// Create a store around an existing in-memory tracker.
+    /// Open (or create) a wallet file sealed with `passphrase`, using the
+    /// production key derivation cost.
+    ///
+    /// A legacy plaintext file is read and flagged
+    /// ([`Self::migrated_from_plaintext`]); the next [`Self::store`] seals
+    /// it. A wrong passphrase or a modified file fails closed.
+    pub fn open_encrypted(
+        path: impl Into<PathBuf>,
+        passphrase: &[u8],
+    ) -> Result<Self, WalletError> {
+        Self::open_encrypted_with(path, passphrase, KdfParams::DEFAULT)
+    }
+
+    /// [`Self::open_encrypted`] with explicit key derivation parameters for
+    /// a new or migrated file. An existing sealed file keeps the parameters
+    /// recorded in its header.
+    pub fn open_encrypted_with(
+        path: impl Into<PathBuf>,
+        passphrase: &[u8],
+        params: KdfParams,
+    ) -> Result<Self, WalletError> {
+        let path = path.into();
+        refuse_symlink(&path)?;
+        let (tracker, metadata, sealing, migrated) = if path.exists() {
+            let bytes = Zeroizing::new(fs::read(&path)?);
+            if vault::is_sealed(&bytes) {
+                let (plaintext, key) = vault::unseal(&bytes, passphrase, FilePurpose::WalletState)?;
+                let (tracker, metadata) = parse_wallet_file(&plaintext)?;
+                (tracker, metadata, key, false)
+            } else {
+                let (tracker, metadata) = parse_wallet_file(&bytes)?;
+                (
+                    tracker,
+                    metadata,
+                    SealingKey::derive(passphrase, params)?,
+                    true,
+                )
+            }
+        } else {
+            (
+                BalanceTracker::new(),
+                serde_json::Value::Null,
+                SealingKey::derive(passphrase, params)?,
+                false,
+            )
+        };
+        Ok(Self {
+            path,
+            tracker,
+            metadata,
+            sealing: Some(sealing),
+            migrated,
+        })
+    }
+
+    /// Create a plaintext store around an existing in-memory tracker.
     #[must_use]
     pub fn from_tracker(path: impl Into<PathBuf>, tracker: BalanceTracker) -> Self {
         Self {
             path: path.into(),
             tracker,
             metadata: serde_json::Value::Null,
+            sealing: None,
+            migrated: false,
         }
+    }
+
+    /// Whether [`Self::store`] seals the file.
+    #[must_use]
+    pub const fn is_encrypted(&self) -> bool {
+        self.sealing.is_some()
+    }
+
+    /// Whether an encrypted open read a legacy plaintext file that the next
+    /// [`Self::store`] will seal.
+    #[must_use]
+    pub const fn migrated_from_plaintext(&self) -> bool {
+        self.migrated
     }
 
     /// Application metadata persisted beside the ledger.
@@ -104,29 +195,43 @@ impl WalletStore {
     /// Persist the complete ledger atomically. The temporary file is created
     /// beside the destination so rename cannot cross filesystems.
     pub fn store(&self) -> Result<(), WalletError> {
-        refuse_symlink(&self.path)?;
-        let parent = match self.path.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
-        create_private_dir(&parent)?;
         let bytes = Zeroizing::new(serde_json::to_vec(&WalletFile {
             version: WALLET_FORMAT_VERSION,
             tracker: self.tracker.clone(),
             metadata: self.metadata.clone(),
         })?);
-        let temporary = temporary_path(&self.path)?;
-        if let Err(error) = write_private(&temporary, &bytes) {
-            let _ = fs::remove_file(&temporary);
-            return Err(error.into());
+        match &self.sealing {
+            Some(key) => {
+                let sealed = key.seal(&bytes, FilePurpose::WalletState)?;
+                write_private_file(&self.path, &sealed)
+            }
+            None => write_private_file(&self.path, &bytes),
         }
-        if let Err(error) = fs::rename(&temporary, &self.path) {
-            let _ = fs::remove_file(&temporary);
-            return Err(error.into());
-        }
-        sync_dir(&parent);
-        Ok(())
     }
+}
+
+/// Atomically replace `path` with `bytes`, owner-only (`0o600`), through a
+/// fresh `O_EXCL` temporary file beside it, a rename, and a directory
+/// `fsync`. A symbolic link at `path` is refused. Used for the wallet state
+/// file and for sealed keys files.
+pub fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), WalletError> {
+    refuse_symlink(path)?;
+    let parent = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    };
+    create_private_dir(&parent)?;
+    let temporary = temporary_path(path)?;
+    if let Err(error) = write_private(&temporary, bytes) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    if let Err(error) = fs::rename(&temporary, path) {
+        let _ = fs::remove_file(&temporary);
+        return Err(error.into());
+    }
+    sync_dir(&parent);
+    Ok(())
 }
 
 /// Refuse to read or replace a wallet path that is a symbolic link: a link
@@ -304,6 +409,121 @@ mod tests {
         let mode = fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert!(leftovers(path.parent().unwrap()).is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    const FAST: KdfParams = KdfParams {
+        memory_kib: 256,
+        iterations: 1,
+        parallelism: 1,
+    };
+
+    const TX_SECRET: [u8; 32] = [0xC7; 32];
+
+    fn tracker_with_secret() -> BalanceTracker {
+        let mut tracker = BalanceTracker::new();
+        tracker.record_tx_keys(
+            zephyr_crypto::Hash([3; 32]),
+            vec![zephyr_crypto::SecretKey(TX_SECRET)],
+        );
+        tracker
+    }
+
+    fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    }
+
+    /// `Z3` (a, b): an encrypted wallet never writes secret material in
+    /// plaintext, in hex or as a JSON byte array, and reopens with the
+    /// right passphrase.
+    #[test]
+    fn z3_encrypted_store_hides_secrets_and_round_trips() {
+        let dir = scratch("sealed");
+        let path = dir.join("wallet.json");
+        let mut store = WalletStore::open_encrypted_with(&path, b"correct horse", FAST).unwrap();
+        assert!(store.is_encrypted());
+        *store.tracker_mut() = tracker_with_secret();
+        store.set_metadata(serde_json::json!({"height": 9}));
+        store.store().unwrap();
+
+        let on_disk = fs::read(&path).unwrap();
+        assert!(vault::is_sealed(&on_disk));
+        let hex_secret: String = TX_SECRET.iter().map(|b| format!("{b:02x}")).collect();
+        assert!(!contains(&on_disk, hex_secret.as_bytes()));
+        assert!(!contains(&on_disk, b"199,199,199"));
+        assert!(!contains(&on_disk, &TX_SECRET));
+        assert!(!contains(&on_disk, b"height"));
+
+        let reopened = WalletStore::open_encrypted(&path, b"correct horse").unwrap();
+        assert_eq!(reopened.metadata()["height"], 9);
+        assert_eq!(
+            reopened
+                .tracker()
+                .tx_keys(&zephyr_crypto::Hash([3; 32]))
+                .unwrap()[0]
+                .0,
+            TX_SECRET
+        );
+        // The plaintext opener refuses a sealed file instead of misreading it.
+        assert!(matches!(
+            WalletStore::open(&path),
+            Err(WalletError::PassphraseRequired)
+        ));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// `Z3` (c): a wrong passphrase or a modified file fails closed and the
+    /// file on disk is left untouched.
+    #[test]
+    fn z3_wrong_passphrase_or_tampering_fails_closed() {
+        let dir = scratch("tamper");
+        let path = dir.join("wallet.json");
+        let mut store = WalletStore::open_encrypted_with(&path, b"pw", FAST).unwrap();
+        *store.tracker_mut() = tracker_with_secret();
+        store.store().unwrap();
+        let original = fs::read(&path).unwrap();
+        assert!(matches!(
+            WalletStore::open_encrypted(&path, b"PW"),
+            Err(WalletError::DecryptionFailed)
+        ));
+        let mut envelope: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        let nonce = envelope["nonce"].as_str().unwrap().to_owned();
+        let flipped = if nonce.ends_with('0') { "1" } else { "0" };
+        envelope["nonce"] = format!("{}{flipped}", &nonce[..nonce.len() - 1]).into();
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert!(matches!(
+            WalletStore::open_encrypted(&path, b"pw"),
+            Err(WalletError::DecryptionFailed)
+        ));
+        let mut envelope: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        envelope["purpose"] = "wallet-keys".into();
+        fs::write(&path, serde_json::to_vec(&envelope).unwrap()).unwrap();
+        assert!(WalletStore::open_encrypted(&path, b"pw").is_err());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// `Z3`: a legacy plaintext wallet opened with a passphrase is sealed by
+    /// the next store.
+    #[test]
+    fn z3_plaintext_wallet_is_migrated_on_store() {
+        let dir = scratch("migrate");
+        let path = dir.join("wallet.json");
+        let mut plain = WalletStore::open(&path).unwrap();
+        *plain.tracker_mut() = tracker_with_secret();
+        plain.store().unwrap();
+        assert!(!vault::is_sealed(&fs::read(&path).unwrap()));
+        let upgraded = WalletStore::open_encrypted_with(&path, b"pw", FAST).unwrap();
+        assert!(upgraded.migrated_from_plaintext());
+        upgraded.store().unwrap();
+        assert!(vault::is_sealed(&fs::read(&path).unwrap()));
+        let reopened = WalletStore::open_encrypted(&path, b"pw").unwrap();
+        assert!(!reopened.migrated_from_plaintext());
+        assert!(reopened
+            .tracker()
+            .tx_keys(&zephyr_crypto::Hash([3; 32]))
+            .is_some());
         let _ = fs::remove_dir_all(dir);
     }
 

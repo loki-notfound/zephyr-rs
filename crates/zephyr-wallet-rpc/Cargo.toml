@@ -12,6 +12,7 @@ description = "Drop-in pure Rust Zephyr wallet JSON-RPC server and zephyrd clien
 bytes.workspace = true
 cuprate-epee-encoding.workspace = true
 rand_core.workspace = true
+rpassword.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signal-hook.workspace = true

@@ -636,6 +636,84 @@ pub struct ConversionContext {
     pub history: Vec<PricingRecord>,
 }
 
+impl ConversionContext {
+    /// Check the oracle signatures of the pricing record and the history
+    /// against the pinned oracle key, before any conversion amount is
+    /// computed (`Z4`). See [`verify_pricing_record`] and
+    /// [`verify_pricing_history`].
+    pub fn verify_oracle(
+        &self,
+        hf_version: u8,
+        oracle_public_key: &str,
+    ) -> Result<(), WalletError> {
+        verify_pricing_record(&self.pricing_record, hf_version, oracle_public_key)?;
+        verify_pricing_history(&self.history, hf_version, oracle_public_key)
+    }
+}
+
+/// Verify a pricing record supplied by an untrusted daemon (`Z4`).
+///
+/// The rules follow `pricing_record::valid` for the signature: before the
+/// Djed hard fork a block carries no pricing record, so a non-empty one is
+/// forged; an empty record (an oracle outage) carries no signature and no
+/// rates, and the builder then refuses the conversion; every other record
+/// must verify against `oracle_public_key` with the canonical message of
+/// `hf_version`.
+///
+/// Limits, inherited from the C++ signing payload: from HF5 on the oracle
+/// signs only `spot` and `timestamp`. The moving averages, the stable and
+/// reserve rates, the ratios, and the yield price are derived by consensus
+/// from chain state and carry no signature, so a hostile daemon can still
+/// lie about them. A valid signature also does not bind the record to a
+/// height. Consensus checks the minted amount of every conversion against
+/// the record stored at `pricing_record_height`, so a transaction built from
+/// spoofed derived rates is rejected by honest nodes rather than settled.
+pub fn verify_pricing_record(
+    record: &PricingRecord,
+    hf_version: u8,
+    oracle_public_key: &str,
+) -> Result<(), WalletError> {
+    if record.is_empty() {
+        return Ok(());
+    }
+    if hf_version < HF_VERSION_DJED {
+        return Err(WalletError::UntrustedPricingRecord(format!(
+            "a pricing record is not allowed before hard fork {HF_VERSION_DJED}"
+        )));
+    }
+    record
+        .verify_signature(oracle_public_key, hf_version)
+        .map_err(|error| {
+            WalletError::UntrustedPricingRecord(format!("oracle signature is invalid: {error}"))
+        })
+}
+
+/// Verify every record of a daemon supplied pricing history (`Z4`).
+///
+/// History entries come from earlier blocks, which may predate the current
+/// hard fork and use an older canonical message, so a non-empty entry must
+/// verify under one of the Djed era versions up to `hf_version`.
+pub fn verify_pricing_history(
+    history: &[PricingRecord],
+    hf_version: u8,
+    oracle_public_key: &str,
+) -> Result<(), WalletError> {
+    for (index, record) in history.iter().enumerate() {
+        if record.is_empty() {
+            continue;
+        }
+        let verified = (HF_VERSION_DJED..=hf_version)
+            .rev()
+            .any(|version| record.verify_signature(oracle_public_key, version).is_ok());
+        if !verified {
+            return Err(WalletError::UntrustedPricingRecord(format!(
+                "pricing record history entry {index} has an invalid oracle signature"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Everything `construct_tx_with_tx_key` takes.
 #[derive(Debug, Clone)]
 pub struct BuildRequest {

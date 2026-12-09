@@ -65,6 +65,7 @@ use zephyr_primitives::{
     TxIn, TxOutTarget, Writer, CURRENT_TRANSACTION_VERSION, NULL_HASH,
 };
 
+use crate::checkpoints::Checkpoints;
 use crate::storage::{Hash32, OutputEntry, ReserveSnapshot};
 
 /// Number of recent timestamps used by the median timestamp rule.
@@ -248,6 +249,10 @@ pub enum ValidationError {
     /// the supply derived pricing record fields.
     #[error("reserve supply is unknown at height {0}; derived pricing fields cannot be checked")]
     SupplyUnavailable(u64),
+    /// A block at a checkpoint height does not carry the checkpoint id
+    /// (`CHECKPOINT VALIDATION FAILED`).
+    #[error("checkpoint validation failed: {0}")]
+    CheckpointMismatch(String),
 }
 
 /// Read only view of the committed chain ledger.
@@ -569,6 +574,10 @@ pub struct ValidatorConfig {
     /// resolution, key images) still applies. Both constructors set it to
     /// false, and P2P sync never sets it.
     pub trusted_import: bool,
+    /// Consensus checkpoints: a block at a pinned height must carry the
+    /// pinned id. [`Self::for_network`] loads the hardcoded table of the
+    /// network; [`Self::replay`] pins nothing.
+    pub checkpoints: Checkpoints,
 }
 
 impl ValidatorConfig {
@@ -594,6 +603,7 @@ impl ValidatorConfig {
             history_complete: false,
             require_coinbase_amounts: false,
             trusted_import: false,
+            checkpoints: Checkpoints::none(),
         }
     }
 
@@ -620,6 +630,7 @@ impl ValidatorConfig {
             history_complete: true,
             require_coinbase_amounts: true,
             trusted_import: false,
+            checkpoints: Checkpoints::for_network(network),
         }
     }
 
@@ -871,6 +882,13 @@ impl BlockValidator {
     ) -> Result<ValidatedBlock, ValidationError> {
         let height = context.height;
         let header = &block.header;
+        // `checkpoints::check_block`: a block at a checkpoint height must
+        // carry the pinned id. Checked first so a forged block at a pinned
+        // height costs no transaction or proof of work verification.
+        let id = block.id();
+        if let Some(reason) = self.config.checkpoints.mismatch(height, &id) {
+            return Err(ValidationError::CheckpointMismatch(reason));
+        }
         let validated_header = self.validate_header(
             header,
             height,
@@ -1012,7 +1030,7 @@ impl BlockValidator {
         let pow_checked = self.verify_pow(&hashing_blob, difficulty, height)?;
 
         Ok(ValidatedBlock {
-            id: block.id(),
+            id,
             height,
             cumulative_difficulty,
             difficulty,
