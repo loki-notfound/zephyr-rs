@@ -43,7 +43,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use thiserror::Error;
-use zephyr_crypto::ringct::{verify_clsags, verify_semantics};
+use zephyr_crypto::ringct::{verify_clsags, verify_semantics_for_fork};
 use zephyr_crypto::{derive_public_key, key_derivation, Address, PublicKey, SecretKey};
 use zephyr_djed::{
     conversion_rate, fee_in_asset_equivalent, fee_in_zeph_equivalent, ma_reserve_ratio,
@@ -1443,7 +1443,9 @@ impl BlockValidator {
                 .rct()
                 .map_err(|_| invalid("malformed Bulletproof+ RingCT sections".to_owned()))?;
             if checks_semantics {
-                verify_semantics(tx, &rct, rate)
+                // The fork version matters: C++ did not verify the
+                // Bulletproof+ equation before HF_VERSION_V6.
+                verify_semantics_for_fork(tx, &rct, rate, hf_version)
                     .map_err(|error| invalid(format!("RingCT semantics: {error}")))?;
             }
             if let Some(ledger) = ctx.ledger {

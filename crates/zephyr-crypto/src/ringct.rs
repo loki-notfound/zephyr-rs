@@ -7,6 +7,9 @@
 //! * [`verify_semantics`]: `verRctSemanticsSimple2`, the Zephyr balance
 //!   check. Conversions scale the destination commitments by
 //!   `COIN / rate` and prove the burnt amount against `maskSums`.
+//!   [`verify_semantics_for_fork`] is the consensus replay entry point: it
+//!   reproduces the historical C++ rule that the aggregate Bulletproof+ was
+//!   not verified before `HF_VERSION_V6`.
 //! * [`verify_clsags`]: `verRctNonSemanticsSimple` for CLSAG rings.
 //!
 //! The signing side ([`sign`]) mirrors `genRctSimple`. Pseudo output masks
@@ -24,7 +27,7 @@ use zephyr_primitives::rct::{
     RctSigPrunable, RctType,
 };
 use zephyr_primitives::types::{Transaction, TxIn, TxOutTarget};
-use zephyr_primitives::{Asset, Writer, COIN};
+use zephyr_primitives::{Asset, Writer, COIN, HF_VERSION_V6};
 
 use crate::bulletproofs_plus::BulletproofPlus;
 use crate::clsag::{self, ClsagSignature, ClsagSigningInput};
@@ -183,7 +186,41 @@ pub fn rct_message(tx: &Transaction, rct: &RctSig) -> Result<[u8; 32], RctError>
 ///
 /// `rate` is the conversion rate selected for the transaction type from the
 /// referenced pricing record. It is ignored for same-asset transfers.
+///
+/// This is the strict rule of the current protocol (`verRctSemanticsZeph`,
+/// `HF_VERSION_V6` and later): the aggregate Bulletproof+ is always verified.
+/// Wallets, the transaction builder, and anything that is not replaying
+/// historical blocks must use this function.
 pub fn verify_semantics(tx: &Transaction, rct: &RctSig, rate: Option<u64>) -> Result<(), RctError> {
+    verify_semantics_for_fork(tx, rct, rate, u8::MAX)
+}
+
+/// [`verify_semantics`] under the consensus rules of hard fork `hf_version`.
+///
+/// From `HF_VERSION_V6` C++ `zephyrd` validates with `verRctSemanticsZeph`,
+/// which verifies the aggregate Bulletproof+ (`verBulletproofPlus` over
+/// `rv.p.bulletproofs_plus`).
+///
+/// Before `HF_VERSION_V6` it validates with `verRctSemanticsSimple`, which
+/// collects the range proofs from `rv.p.bulletproofs` (the original
+/// Bulletproof list, always empty for `RCTTypeBulletproofPlus`) and therefore
+/// never evaluates the Bulletproof+ equation. Only the proof shape is
+/// constrained there, through `n_bulletproof_plus_amounts`: `L` and `R` have
+/// the same length in `6..=10` and the output count `n` satisfies
+/// `n <= 2^(|L| - 6) < 2 * n`. Mainnet contains transactions below the V6
+/// fork height whose range proof does not verify (the first is
+/// `b17ef3d2e65ab980c8bd6cbe3210a8b3c9e417fb9621209380f7c1f756fcb2ed` in
+/// block 289260), so replaying the chain requires reproducing that rule.
+/// Every other check (shape, asset flow, mint amount, burnt mask, and the
+/// commitment balance) is identical on both sides of the fork.
+///
+/// Only block replay may pass a historical `hf_version`.
+pub fn verify_semantics_for_fork(
+    tx: &Transaction,
+    rct: &RctSig,
+    rate: Option<u64>,
+    hf_version: u8,
+) -> Result<(), RctError> {
     let RctSigPrunable::BulletproofPlus {
         bulletproofs_plus,
         clsags,
@@ -285,8 +322,17 @@ pub fn verify_semantics(tx: &Transaction, rct: &RctSig, rate: Option<u64>) -> Re
 
     let commitments: Vec<PublicKey> = rct.base.out_pk.iter().map(|key| PublicKey(*key)).collect();
     let proof = &bulletproofs_plus[0];
+    // n_bulletproof_plus_amounts, enforced by both C++ verifiers: the proof
+    // is sized for exactly this many outputs, neither too small nor padded.
     let capacity = proof.validate().map_err(|_| RctError::RangeProof)?;
-    if capacity < commitments.len() || !typed_proof(proof)?.verify(&commitments) {
+    if capacity < commitments.len() || commitments.len() * 2 <= capacity {
+        return Err(RctError::RangeProof);
+    }
+    if hf_version < HF_VERSION_V6 {
+        // verRctSemanticsSimple never reaches verBulletproofPlus.
+        return Ok(());
+    }
+    if !typed_proof(proof)?.verify(&commitments) {
         return Err(RctError::RangeProof);
     }
     Ok(())
