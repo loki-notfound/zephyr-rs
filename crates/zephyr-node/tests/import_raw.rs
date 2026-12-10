@@ -113,7 +113,9 @@ fn package(block: &Block, height: u64) -> BlockPackage {
     let blob = block.to_bytes();
     BlockPackage {
         block: block.clone(),
-        block_weight: blob.len() as u64,
+        // `get_block_weight`: the miner transaction weight, as stored by the
+        // exporting C++ node.
+        block_weight: zephyr_node::block_weight::<Vec<u8>>(block, &[]).unwrap(),
         block_blob: blob,
         tx_blobs: Vec::new(),
         cumulative_difficulty: 1 + u128::from(height),
@@ -135,7 +137,7 @@ fn genesis_package() -> BlockPackage {
     let blob = store.get_block(0).unwrap();
     BlockPackage {
         block: Block::from_bytes(&blob).unwrap(),
-        block_weight: blob.len() as u64,
+        block_weight: store.height_meta(0).unwrap().unwrap().block_weight,
         block_blob: blob,
         tx_blobs: Vec::new(),
         cumulative_difficulty: store.cumulative_difficulty(0).unwrap().unwrap(),
@@ -248,8 +250,8 @@ fn captured_devnet_blocks_round_trip_through_the_cpp_layout() {
         packages.push((
             vector.height,
             BlockPackage {
+                block_weight: zephyr_node::block_weight(&block, &tx_blobs).unwrap(),
                 block,
-                block_weight: blob.len() as u64,
                 block_blob: blob,
                 tx_blobs,
                 cumulative_difficulty: (u128::from(vector.height) << 64) | 0xffff,
@@ -721,6 +723,20 @@ fn exported_metadata_must_match_the_recomputed_chain() {
     for error in refused(&raw_file(0, &packages), 1) {
         assert!(
             matches!(error, ImportError::InvalidBlock { height: 2, ref reason } if reason.contains("generated coins")),
+            "{error}"
+        );
+    }
+    // A bare blob size where the exporter wrote `get_block_weight` (or any
+    // other weight drift) fails closed before the median windows diverge.
+    packages[2] = package(&blocks[1], 2);
+    packages[2].block_weight = packages[2].block_blob.len() as u64;
+    assert_ne!(
+        packages[2].block_weight,
+        package(&blocks[1], 2).block_weight
+    );
+    for error in refused(&raw_file(0, &packages), 1) {
+        assert!(
+            matches!(error, ImportError::InvalidBlock { height: 2, ref reason } if reason.contains("block weight")),
             "{error}"
         );
     }

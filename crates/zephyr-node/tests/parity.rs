@@ -28,7 +28,10 @@ use cuprate_levin::header::BucketHead;
 use serde_json::{json, Value};
 use zephyr_diff_oracle::{BlockVector, Vectors};
 use zephyr_djed::{reserve_info, CirculatingSupply};
-use zephyr_node::difficulty::{median, next_difficulty, weight_limit, weight_median};
+use zephyr_node::difficulty::{
+    block_weight_limits, median, next_difficulty, weight_limit, weight_median,
+    LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE,
+};
 use zephyr_node::p2p::{
     zephyr_protocol, BasicNodeData, BlockCompleteEntry, ChainRequest, ChainResponse, ChainState,
     CoreSyncData, GetObjectsRequest, GetObjectsResponse, HandshakeRequest, HandshakeResponse,
@@ -238,6 +241,9 @@ fn seed_store(store: &NodeStore) -> Vectors {
         record.difficulty = header.difficulty;
         record.reward = header.reward;
         record.block_weight = 300_000 + (index as u64 % 40) * 1_000;
+        // The reference long term weight: `get_next_long_term_block_weight`
+        // clamps every block of this chain to `300000 * 10 / 17`.
+        record.long_term_weight = Some(header.long_term_weight);
         record.pricing_record = Some(block_header.pricing_record.clone());
 
         if let Some(vector) = by_height.get(&header.height) {
@@ -664,7 +670,19 @@ fn restricted_rpc_matches_reference_fields_and_values() {
     let chain_height = tip.0 + 1;
     let total_transactions = store.total_transactions().expect("tx count");
     let weights = store.recent_weights(100).expect("weights");
-    let expected_median = weight_median(&weights);
+    // At height 637600 the C++ node is past the 100000 block long term
+    // window, so the median is the short term median bounded below by the
+    // long term effective median (`update_next_cumulative_weight_limit`).
+    assert!(chain_height >= LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE);
+    let long_term = store
+        .long_term_weights(
+            chain_height - LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE,
+            LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE as usize,
+        )
+        .expect("long term weights");
+    assert!(long_term.iter().all(|&weight| weight == 176_470));
+    let expected_median = block_weight_limits(&weights, Some(median(&long_term))).median;
+    assert_eq!(expected_median, weight_median(&weights).max(300_000));
     let snapshot = &window.reserve_info;
     let supply = CirculatingSupply {
         zeph: snapshot.zeph_reserve.parse().expect("zeph"),
@@ -779,6 +797,7 @@ fn restricted_rpc_matches_reference_fields_and_values() {
     );
     assert_eq!(header["reward"], tip_header.reward);
     assert_eq!(header["num_txes"], tip_header.num_txes);
+    assert_eq!(header["long_term_weight"], tip_header.long_term_weight);
     assert_eq!(header["pow_hash"], "");
     assert_eq!(header["rewards"], json!([]));
     assert_eq!(

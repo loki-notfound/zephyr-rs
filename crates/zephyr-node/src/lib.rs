@@ -23,8 +23,8 @@ pub mod validator;
 pub use checkpoints::{CheckpointError, Checkpoints};
 pub use rpc::{error_code, spawn, HttpRequest, RpcContext, RpcError, RpcServer};
 pub use storage::{
-    from_hex, to_hex, BlockRecord, ChainTip, Hash32, HeightMeta, NodeError, NodeStore, OutputEntry,
-    ReserveSnapshot,
+    block_weight, from_hex, to_hex, BlockRecord, ChainTip, Hash32, HeightMeta, NodeError,
+    NodeStore, OutputEntry, ReserveSnapshot,
 };
 pub use validator::{
     add_fee, block_id_from_parts, block_reward, build_reserve_snapshot, fee_asset_key,

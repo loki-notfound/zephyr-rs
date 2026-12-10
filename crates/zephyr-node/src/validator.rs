@@ -1749,10 +1749,18 @@ pub const UNAUDITABLE_ZEPH_AMOUNT: u64 = 1_921_650_000_000_000_000;
 
 /// `get_block_reward` from `cryptonote_basic_impl.cpp`.
 ///
-/// `median_weight` is clamped up to the full reward zone; a block heavier
-/// than twice the clamped median is invalid and yields `None`. Lighter
-/// blocks above the median receive the quadratic penalty, computed in 128
-/// bit arithmetic exactly like `mul128` and `div128_64`.
+/// `median_weight` is `m_current_block_cumul_weight_median` (see
+/// [`crate::difficulty::block_weight_limits`]) and `current_block_weight`
+/// the cumulative block weight, the `get_transaction_weight` sum of the
+/// block. The median is clamped up to `get_min_block_weight(version)`,
+/// which is the same full reward zone for every hard fork version, so the
+/// version argument of the C++ helper is not needed. A block no heavier
+/// than the median receives the full base reward; a block heavier than
+/// twice the median is invalid and yields `None`. A block in between
+/// receives the quadratic penalty
+/// `base * ((2 * median - weight) * weight) / median / median`, with the
+/// `uint64_t` multiplicand wrapping like the C++ code and the product and
+/// both divisions done in 128 bits exactly like `mul128` and `div128_64`.
 #[must_use]
 pub fn block_reward(
     median_weight: u64,
@@ -1768,18 +1776,18 @@ pub fn block_reward(
     if base_reward < FINAL_SUBSIDY_PER_MINUTE * target_minutes {
         base_reward = FINAL_SUBSIDY_PER_MINUTE * target_minutes;
     }
-    let median_weight = median_weight.max(crate::difficulty::FULL_REWARD_ZONE);
+    // "make it soft"
+    let median_weight = median_weight.max(crate::difficulty::full_reward_zone(0));
     if current_block_weight <= median_weight {
         return Some(base_reward);
     }
-    if current_block_weight > 2 * median_weight {
+    let double_median = median_weight.wrapping_mul(2);
+    if current_block_weight > double_median {
         return None;
     }
-    let multiplicand =
-        u128::from(2 * median_weight - current_block_weight) * u128::from(current_block_weight);
-    // `uint64_t multiplicand` wraps in C++; block weights are far below the
-    // point where it could.
-    let multiplicand = multiplicand as u64;
+    let multiplicand = double_median
+        .wrapping_sub(current_block_weight)
+        .wrapping_mul(current_block_weight);
     let product = u128::from(base_reward) * u128::from(multiplicand);
     let reward = product / u128::from(median_weight) / u128::from(median_weight);
     u64::try_from(reward).ok()

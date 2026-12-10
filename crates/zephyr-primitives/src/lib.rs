@@ -21,6 +21,7 @@ pub mod network;
 pub mod rct;
 pub mod types;
 pub mod varint;
+pub mod weight;
 
 pub use amount::{AtomicAmount, COIN, DISPLAY_DECIMAL_POINT};
 pub use asset::Asset;
@@ -39,3 +40,4 @@ pub use types::{
     pricing_record_size, Block, BlockHeader, Signature, Transaction, TransactionPrefix, TxIn,
     TxOut, TxOutTarget, TxOutToScript, CURRENT_TRANSACTION_VERSION,
 };
+pub use weight::{transaction_weight, transaction_weight_clawback, WeightError};

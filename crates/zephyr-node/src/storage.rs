@@ -29,6 +29,7 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 use redb::{Database, Durability, ReadableTable, ReadableTableMetadata, TableDefinition};
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,10 @@ use zephyr_djed::CirculatingSupply;
 use zephyr_oracle::PricingRecord;
 use zephyr_primitives::hardforks::HF_VERSION_PR_UPDATE;
 use zephyr_primitives::{Block, Network, Transaction, TxIn, TxOutTarget};
+
+use crate::difficulty::{
+    next_long_term_block_weight, RollingMedian, LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE,
+};
 
 /// A raw 32 byte block or transaction hash.
 pub type Hash32 = [u8; 32];
@@ -73,6 +78,10 @@ const OUTPUTS: TableDefinition<u64, &[u8]> = TableDefinition::new("rct_outputs")
 /// Spent key images keyed by the raw 32 byte image, valued by the height of
 /// the spending block.
 const SPENT_KEY_IMAGES: TableDefinition<&[u8], u64> = TableDefinition::new("spent_key_images");
+/// Long term block weights keyed by height, the `bwt_long_term_weight`
+/// column of the C++ `block_info` table, kept apart from the JSON metadata so
+/// the 100000 block long term median window reads fast.
+const LONG_TERM_WEIGHTS: TableDefinition<u64, u64> = TableDefinition::new("long_term_weights");
 
 const META_NETWORK: &str = "network";
 const META_TIP_HEIGHT: &str = "tip_height";
@@ -81,6 +90,15 @@ const META_RESERVE_INFO: &str = "reserve_info";
 const META_TX_COUNT: &str = "tx_count";
 const META_LEDGER_COMPLETE: &str = "ledger_complete";
 const META_IMPORT_CHECKPOINT: &str = "import_checkpoint";
+/// Version of the stored block weight accounting. Stores written before
+/// version 1 kept the raw blob sizes (no Bulletproof clawback) and no long
+/// term weights; opening such a store recomputes both once.
+const META_BLOCK_WEIGHT_SCHEMA: &str = "block_weight_schema";
+/// The current [`META_BLOCK_WEIGHT_SCHEMA`]: `get_transaction_weight` block
+/// weights plus `get_next_long_term_block_weight` long term weights.
+const BLOCK_WEIGHT_SCHEMA: u8 = 1;
+/// Heights recomputed per write transaction by the weight migration.
+const WEIGHT_MIGRATION_CHUNK: u64 = 4096;
 
 /// Errors returned by the node storage and RPC layer.
 #[derive(Debug, Error)]
@@ -146,7 +164,9 @@ pub struct HeightMeta {
     pub difficulty: u64,
     /// Base block reward reported by the reference node, or zero when unknown.
     pub reward: u64,
-    /// Serialized block weight, used for weight accounting.
+    /// Block weight, `get_transaction_weight` of the miner transaction plus
+    /// that of every other transaction (blob size plus the Bulletproof
+    /// clawback), exactly the value `BlockchainLMDB::add_block` stores.
     pub block_weight: u64,
     /// Non-coinbase transaction ids in block order.
     pub tx_hashes: Vec<Hash32>,
@@ -368,8 +388,14 @@ pub struct BlockRecord {
     pub difficulty: u64,
     /// Base block reward, or zero when unknown.
     pub reward: u64,
-    /// Serialized block weight.
+    /// Block weight: the `get_transaction_weight` sum over the miner
+    /// transaction and every other transaction.
     pub block_weight: u64,
+    /// Long term block weight from `get_next_long_term_block_weight`. `None`
+    /// stores the block weight, which is the C++ value for every block below
+    /// height `CRYPTONOTE_LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE`; the consensus
+    /// path ([`crate::p2p::BlockCommitter`]) always sets it.
+    pub long_term_weight: Option<u64>,
     /// Raw pricing record bytes, when the block carries one.
     pub pricing_record: Option<Vec<u8>>,
     /// Non-coinbase transaction ids.
@@ -402,6 +428,7 @@ impl BlockRecord {
             difficulty: 0,
             reward: 0,
             block_weight: 0,
+            long_term_weight: None,
             pricing_record: None,
             tx_hashes: Vec::new(),
             transactions: Vec::new(),
@@ -440,6 +467,15 @@ pub struct ChainTip {
     pub hash: Hash32,
 }
 
+/// The long term weight median of one window, cached by the hash of the
+/// window's last block like `m_long_term_block_weights_cache_tip_hash`.
+#[derive(Debug)]
+struct LongTermWeightCache {
+    tip_hash: Hash32,
+    count: usize,
+    median: RollingMedian,
+}
+
 /// Pure Rust node storage.
 pub struct NodeStore {
     database: Database,
@@ -450,6 +486,8 @@ pub struct NodeStore {
     /// crash in between rolls the file back to the last durable commit,
     /// which is always a consistent chain prefix.
     deferred_durability: AtomicBool,
+    /// `m_long_term_block_weights_cache_rolling_median`.
+    long_term_cache: Mutex<Option<LongTermWeightCache>>,
 }
 
 impl NodeStore {
@@ -461,8 +499,10 @@ impl NodeStore {
             database,
             path: Some(path),
             deferred_durability: AtomicBool::new(false),
+            long_term_cache: Mutex::new(None),
         };
         store.ensure_tables()?;
+        store.migrate_block_weights()?;
         Ok(store)
     }
 
@@ -476,8 +516,10 @@ impl NodeStore {
             database,
             path: None,
             deferred_durability: AtomicBool::new(false),
+            long_term_cache: Mutex::new(None),
         };
         store.ensure_tables()?;
+        store.migrate_block_weights()?;
         Ok(store)
     }
 
@@ -499,9 +541,178 @@ impl NodeStore {
             write.open_table(META).map_err(storage)?;
             write.open_table(OUTPUTS).map_err(storage)?;
             write.open_table(SPENT_KEY_IMAGES).map_err(storage)?;
+            write.open_table(LONG_TERM_WEIGHTS).map_err(storage)?;
         }
         write.commit().map_err(storage)?;
         Ok(())
+    }
+
+    /// Bring the stored block weights to [`BLOCK_WEIGHT_SCHEMA`].
+    ///
+    /// Earlier versions stored the raw blob sizes as block weight, without
+    /// the Bulletproof clawback of `get_transaction_weight`, and no long term
+    /// weights. Every block whose blob and transactions are stored gets its
+    /// weight recomputed from them; a block without its body keeps the stored
+    /// weight. The long term weights are then rebuilt in height order with
+    /// `get_next_long_term_block_weight`, which needs the 100000 preceding
+    /// long term weights from height 100000 on; a store with a gap in that
+    /// window stores the block weight instead. The migration commits in
+    /// chunks and only marks the store migrated at the end, so an
+    /// interrupted run simply starts over.
+    fn migrate_block_weights(&self) -> Result<(), NodeError> {
+        if self.get_meta(META_BLOCK_WEIGHT_SCHEMA)?.as_deref() == Some(&[BLOCK_WEIGHT_SCHEMA]) {
+            return Ok(());
+        }
+        if let Some((tip, _)) = self.tip()? {
+            let window_size = LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE as usize;
+            let mut window = RollingMedian::new(window_size);
+            let mut previous: Option<u64> = None;
+            let mut start = 0_u64;
+            while start <= tip {
+                let end = start.saturating_add(WEIGHT_MIGRATION_CHUNK - 1).min(tip);
+                let mut updates = Vec::new();
+                for meta in self.meta_range(start, end)? {
+                    if previous.map_or(meta.height != 0, |height| height + 1 != meta.height) {
+                        window = RollingMedian::new(window_size);
+                    }
+                    previous = Some(meta.height);
+                    let block_weight = self
+                        .stored_block_weight(&meta)?
+                        .unwrap_or(meta.block_weight);
+                    let long_term_median = (meta.height >= LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE
+                        && window.len() == window_size)
+                        .then(|| window.median());
+                    let long_term_weight =
+                        next_long_term_block_weight(block_weight, long_term_median);
+                    window.insert(long_term_weight);
+                    updates.push((meta, block_weight, long_term_weight));
+                }
+                let write = self.database.begin_write().map_err(storage)?;
+                {
+                    let mut metas = write.open_table(HEIGHT_META).map_err(storage)?;
+                    let mut long_term = write.open_table(LONG_TERM_WEIGHTS).map_err(storage)?;
+                    for (mut meta, block_weight, long_term_weight) in updates {
+                        if meta.block_weight != block_weight {
+                            meta.block_weight = block_weight;
+                            let bytes = serde_json::to_vec(&meta)?;
+                            metas
+                                .insert(meta.height, bytes.as_slice())
+                                .map_err(storage)?;
+                        }
+                        long_term
+                            .insert(meta.height, long_term_weight)
+                            .map_err(storage)?;
+                    }
+                }
+                write.commit().map_err(storage)?;
+                start = end + 1;
+            }
+        }
+        self.set_meta(META_BLOCK_WEIGHT_SCHEMA, &[BLOCK_WEIGHT_SCHEMA])?;
+        Ok(())
+    }
+
+    /// The block weight of a stored block recomputed from its blob and its
+    /// transaction blobs, or `None` when part of the body is not stored.
+    fn stored_block_weight(&self, meta: &HeightMeta) -> Result<Option<u64>, NodeError> {
+        let blob = match self.get_block(meta.height) {
+            Ok(blob) => blob,
+            Err(NodeError::NotFound(_)) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let Ok(block) = Block::from_bytes(&blob) else {
+            return Ok(None);
+        };
+        let mut blobs = Vec::with_capacity(block.tx_hashes.len());
+        for hash in &block.tx_hashes {
+            match self.get_transaction(hash) {
+                Ok(blob) => blobs.push(blob),
+                Err(NodeError::NotFound(_)) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(block_weight(&block, &blobs).ok())
+    }
+
+    /// The stored long term weight of the block at `height`.
+    pub fn long_term_weight(&self, height: u64) -> Result<Option<u64>, NodeError> {
+        let read = self.database.begin_read().map_err(storage)?;
+        let table = read.open_table(LONG_TERM_WEIGHTS).map_err(storage)?;
+        Ok(table
+            .get(height)
+            .map_err(storage)?
+            .map(|value| value.value()))
+    }
+
+    /// The stored long term weights of heights `start..start + count`, the
+    /// C++ `get_long_term_block_weights(start_height, count)`. A store that
+    /// starts mid-chain returns only the heights it holds.
+    pub fn long_term_weights(&self, start: u64, count: usize) -> Result<Vec<u64>, NodeError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let end = start.saturating_add(count as u64 - 1);
+        let read = self.database.begin_read().map_err(storage)?;
+        let table = read.open_table(LONG_TERM_WEIGHTS).map_err(storage)?;
+        let mut out = Vec::with_capacity(count);
+        for entry in table.range(start..=end).map_err(storage)? {
+            out.push(entry.map_err(storage)?.1.value());
+        }
+        Ok(out)
+    }
+
+    /// `Blockchain::get_long_term_block_weight_median(start_height, count)`.
+    ///
+    /// The median of the long term weights of heights `start..start + count`.
+    /// Like the C++ helper it keeps one rolling window cached by the hash of
+    /// the window's last block: asking for the same window again is a
+    /// lookup, asking for the window one block further up inserts the one new
+    /// weight, and anything else (a reorganisation, a different window size)
+    /// rebuilds the window from storage.
+    pub fn long_term_weight_median(&self, start: u64, count: usize) -> Result<u64, NodeError> {
+        if count == 0 {
+            return Err(NodeError::BadRequest(
+                "long term weight median of zero blocks".to_owned(),
+            ));
+        }
+        let tip_height = start.saturating_add(count as u64 - 1);
+        let tip_hash = self.optional_block_hash(tip_height)?;
+        let mut cache = self
+            .long_term_cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let (Some(hash), Some(cached)) = (tip_hash, cache.as_mut()) {
+            let full = cached.count == count && cached.median.len() == count;
+            if full && cached.tip_hash == hash {
+                return Ok(cached.median.median());
+            }
+            if full && tip_height > 0 {
+                let previous = self.optional_block_hash(tip_height - 1)?;
+                if previous == Some(cached.tip_hash) {
+                    if let Some(weight) = self.long_term_weight(tip_height)? {
+                        cached.median.insert(weight);
+                        cached.tip_hash = hash;
+                        return Ok(cached.median.median());
+                    }
+                }
+            }
+        }
+        let median = RollingMedian::from_values(count, self.long_term_weights(start, count)?);
+        let value = median.median();
+        *cache = tip_hash.map(|tip_hash| LongTermWeightCache {
+            tip_hash,
+            count,
+            median,
+        });
+        Ok(value)
+    }
+
+    fn optional_block_hash(&self, height: u64) -> Result<Option<Hash32>, NodeError> {
+        match self.get_block_hash(height) {
+            Ok(hash) => Ok(Some(hash)),
+            Err(NodeError::NotFound(_)) => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     /// Configure the network identifier stored in metadata.
@@ -675,6 +886,15 @@ impl NodeStore {
                 .insert(
                     record.height,
                     record.cumulative_difficulty.to_le_bytes().as_slice(),
+                )
+                .map_err(storage)?;
+            drop(table);
+
+            let mut table = write.open_table(LONG_TERM_WEIGHTS).map_err(storage)?;
+            table
+                .insert(
+                    record.height,
+                    record.long_term_weight.unwrap_or(record.block_weight),
                 )
                 .map_err(storage)?;
             drop(table);
@@ -927,7 +1147,11 @@ impl NodeStore {
         let blob = block.to_bytes();
         let mut record = BlockRecord::new(0, id);
         record.header_blob = block.header.to_bytes();
-        record.block_weight = block.miner_tx.to_bytes().len() as u64;
+        // `handle_block_to_main_chain` weighs the genesis block like any
+        // other: the `get_transaction_weight` of its miner transaction.
+        record.block_weight = block_weight::<Vec<u8>>(&block, &[])
+            .map_err(|error| NodeError::BadRequest(format!("genesis weight: {error}")))?;
+        record.long_term_weight = Some(record.block_weight);
         record.block_blob = Some(blob);
         record.timestamp = 0;
         record.major_version = 1;
@@ -984,6 +1208,7 @@ impl NodeStore {
         record.difficulty = meta.difficulty;
         record.reward = meta.reward;
         record.block_weight = meta.block_weight;
+        record.long_term_weight = self.long_term_weight(height)?;
         record.pricing_record = self.pricing_record_bytes(height)?;
         record.transactions = meta
             .tx_hashes
@@ -1521,6 +1746,27 @@ impl NodeStore {
     }
 }
 
+/// The C++ cumulative block weight of `handle_block_to_main_chain`:
+/// `get_transaction_weight(miner_tx)` plus `get_transaction_weight(tx,
+/// blob.size())` of every other transaction, with `tx_blobs` in block order.
+///
+/// The miner transaction is weighed at its serialized size, the
+/// `blob_size` the C++ parser caches for it.
+pub fn block_weight<B: AsRef<[u8]>>(
+    block: &Block,
+    tx_blobs: &[B],
+) -> Result<u64, zephyr_primitives::WeightError> {
+    let mut weight = block.miner_tx.serialized_weight()?;
+    for blob in tx_blobs {
+        let blob = blob.as_ref();
+        let tx = Transaction::from_bytes(blob).map_err(zephyr_primitives::WeightError::Codec)?;
+        weight = weight
+            .checked_add(tx.weight(blob.len())?)
+            .ok_or(zephyr_primitives::WeightError::Overflow)?;
+    }
+    Ok(weight)
+}
+
 fn ledger_error(error: NodeError) -> crate::validator::ValidationError {
     crate::validator::ValidationError::Ledger(error.to_string())
 }
@@ -1575,6 +1821,9 @@ fn remove_height(write: &redb::WriteTransaction, height: u64) -> Result<(), Node
     drop(table);
     let mut table = write.open_table(RESERVE_SNAPSHOTS).map_err(storage)?;
     let _ = table.remove(height).map_err(storage)?;
+    drop(table);
+    let mut table = write.open_table(LONG_TERM_WEIGHTS).map_err(storage)?;
+    let _ = table.remove(height).map_err(storage)?;
     Ok(())
 }
 
@@ -1599,4 +1848,179 @@ pub fn from_hex(value: &str) -> Result<Vec<u8>, NodeError> {
     }
     zephyr_primitives::decode_hex(value)
         .ok_or_else(|| NodeError::BadRequest("invalid hex".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zephyr_primitives::rct::{EcdhInfo, RctSigBase, RctType};
+    use zephyr_primitives::{BlockHeader, TransactionPrefix, TxOut, Writer};
+
+    /// A three output Bulletproof+ transaction: its aggregate proof pads to
+    /// four outputs, so `get_transaction_weight` adds a clawback of
+    /// `(320 * 4 - 704) * 4 / 5 = 460` bytes to its blob size.
+    fn three_output_tx() -> Vec<u8> {
+        let outputs = 3;
+        let mut prunable = Writer::new();
+        prunable.write_varint(1);
+        prunable.write_bytes(&[0x11; 6 * 32]);
+        for _ in 0..2 {
+            prunable.write_varint(8);
+            prunable.write_bytes(&[0x22; 8 * 32]);
+        }
+        prunable.write_bytes(&[0x33; (16 + 2) * 32 + 32]);
+        Transaction {
+            prefix: TransactionPrefix {
+                version: 2,
+                unlock_time: 0,
+                vin: vec![TxIn::Key {
+                    amount: 0,
+                    asset_type: b"ZEPH".to_vec(),
+                    key_offsets: (1..=16).collect(),
+                    k_image: [0x44; 32],
+                }],
+                vout: (0..outputs)
+                    .map(|index| zephyr_primitives::TxOut {
+                        amount: 0,
+                        target: TxOutTarget::TaggedKey {
+                            key: [index as u8; 32],
+                            asset_type: b"ZEPH".to_vec(),
+                            view_tag: 0,
+                        },
+                    })
+                    .collect::<Vec<TxOut>>(),
+                extra: Vec::new(),
+                pricing_record_height: 0,
+                amount_burnt: 0,
+                amount_minted: 0,
+            },
+            signatures: Vec::new(),
+            rct_base: RctSigBase {
+                rct_type: RctType::BulletproofPlus,
+                fee: 1_000,
+                pseudo_outs: Vec::new(),
+                ecdh_info: vec![EcdhInfo::default(); outputs],
+                out_pk: vec![[0x55; 32]; outputs],
+                mask_sums: None,
+            }
+            .to_bytes()
+            .unwrap(),
+            rct_prunable: prunable.into_bytes(),
+        }
+        .to_bytes()
+    }
+
+    #[test]
+    fn a_store_with_bare_blob_weights_is_migrated_to_cpp_weights() {
+        let store = NodeStore::in_memory().unwrap();
+        // A fresh store is already on the current weight schema.
+        assert_eq!(
+            store.get_meta(META_BLOCK_WEIGHT_SCHEMA).unwrap(),
+            Some(vec![BLOCK_WEIGHT_SCHEMA])
+        );
+
+        let config = Network::Mainnet.config();
+        let miner_tx =
+            Transaction::from_bytes(&zephyr_primitives::decode_hex(config.genesis_tx).unwrap())
+                .unwrap();
+        let tx_blob = three_output_tx();
+        let tx_hash = Transaction::from_bytes(&tx_blob).unwrap().hash();
+        let block = Block {
+            header: BlockHeader {
+                major_version: 1,
+                minor_version: 1,
+                timestamp: 0,
+                prev_id: [0; 32],
+                nonce: 0,
+                pricing_record: vec![0; zephyr_primitives::pricing_record_size(1)],
+            },
+            miner_tx,
+            tx_hashes: vec![tx_hash],
+        };
+        let bare = (block.miner_tx.to_bytes().len() + tx_blob.len()) as u64;
+        let exact = block_weight(&block, &[&tx_blob]).unwrap();
+        assert_eq!(exact, bare + 460);
+
+        // What an earlier version stored: the bare blob sizes, no long term
+        // weights, no schema marker.
+        let mut record = BlockRecord::new(0, block.id());
+        record.block_blob = Some(block.to_bytes());
+        record.block_weight = bare;
+        record.tx_hashes = vec![tx_hash];
+        record.transactions = vec![(tx_hash, tx_blob)];
+        store.commit_block(&record).unwrap();
+        // A block stored without its body keeps its weight.
+        let mut headless = BlockRecord::new(1, [0x01; 32]);
+        headless.block_weight = 777;
+        store.commit_block(&headless).unwrap();
+        {
+            let write = store.database.begin_write().unwrap();
+            {
+                let mut table = write.open_table(LONG_TERM_WEIGHTS).unwrap();
+                table.remove(0).unwrap();
+                table.remove(1).unwrap();
+                let mut meta = write.open_table(META).unwrap();
+                meta.remove(META_BLOCK_WEIGHT_SCHEMA).unwrap();
+            }
+            write.commit().unwrap();
+        }
+        assert_eq!(store.long_term_weight(0).unwrap(), None);
+
+        store.migrate_block_weights().unwrap();
+        assert_eq!(store.height_meta(0).unwrap().unwrap().block_weight, exact);
+        assert_eq!(store.long_term_weight(0).unwrap(), Some(exact));
+        assert_eq!(store.height_meta(1).unwrap().unwrap().block_weight, 777);
+        assert_eq!(store.long_term_weight(1).unwrap(), Some(777));
+        assert_eq!(
+            store.get_meta(META_BLOCK_WEIGHT_SCHEMA).unwrap(),
+            Some(vec![BLOCK_WEIGHT_SCHEMA])
+        );
+        // The rest of the metadata is untouched.
+        let meta = store.height_meta(0).unwrap().unwrap();
+        assert_eq!(meta.tx_hashes, vec![tx_hash]);
+        assert_eq!(meta.key_images, vec![[0x44; 32]]);
+
+        // A migrated store is not migrated again.
+        {
+            let write = store.database.begin_write().unwrap();
+            {
+                let mut table = write.open_table(LONG_TERM_WEIGHTS).unwrap();
+                table.insert(1, 999).unwrap();
+            }
+            write.commit().unwrap();
+        }
+        store.migrate_block_weights().unwrap();
+        assert_eq!(store.long_term_weight(1).unwrap(), Some(999));
+    }
+
+    #[test]
+    fn an_on_disk_store_is_migrated_when_opened() {
+        let dir = std::env::temp_dir().join(format!(
+            "zephyr-node-weight-migration-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("chain.redb");
+        {
+            let store = NodeStore::open(&path).unwrap();
+            let genesis = store.seed_genesis(Network::Mainnet).unwrap();
+            assert_eq!(store.get_block_hash(0).unwrap(), genesis);
+            // Roll back to what an earlier version left on disk.
+            let write = store.database.begin_write().unwrap();
+            {
+                let mut table = write.open_table(LONG_TERM_WEIGHTS).unwrap();
+                table.remove(0).unwrap();
+                let mut meta = write.open_table(META).unwrap();
+                meta.remove(META_BLOCK_WEIGHT_SCHEMA).unwrap();
+            }
+            write.commit().unwrap();
+        }
+        let store = NodeStore::open(&path).unwrap();
+        let weight = store.height_meta(0).unwrap().unwrap().block_weight;
+        assert_eq!(store.long_term_weight(0).unwrap(), Some(weight));
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -40,7 +40,7 @@ use zephyr_djed::{
 };
 use zephyr_oracle::PricingRecord;
 use zephyr_primitives::hardforks::HF_VERSION_DJED;
-use zephyr_primitives::rct::{EcdhInfo, RctSigBase, RctSigPrunable, RctType};
+use zephyr_primitives::rct::{EcdhInfo, RctSigBase, RctType};
 use zephyr_primitives::{
     Asset, Network, Transaction, TransactionPrefix, TxIn, TxOut, TxOutTarget, Writer,
 };
@@ -536,37 +536,14 @@ pub fn calculate_fee_from_weight(base_fee: u64, weight: u64, quantization_mask: 
 }
 
 /// `get_transaction_weight`: blob size plus `get_transaction_weight_clawback`.
+///
+/// Delegates to the consensus port in `zephyr_primitives::weight`, the same
+/// function the node uses for block weight. A transaction whose range proofs
+/// cannot be weighed (which the builder never produces) falls back to its
+/// blob size.
 #[must_use]
 pub fn transaction_weight(tx: &Transaction, blob_size: usize) -> u64 {
-    let blob_size = blob_size as u64;
-    if tx.prefix.version < 2 || tx.rct_type() != Some(RctType::BulletproofPlus.as_u8()) {
-        return blob_size;
-    }
-    let Ok(rct) = tx.rct() else {
-        return blob_size;
-    };
-    let RctSigPrunable::BulletproofPlus {
-        bulletproofs_plus, ..
-    } = &rct.prunable
-    else {
-        return blob_size;
-    };
-    let n_padded_outputs: u64 = bulletproofs_plus
-        .iter()
-        .filter_map(|proof| proof.validate().ok())
-        .map(|capacity| capacity as u64)
-        .sum();
-    if n_padded_outputs <= 2 {
-        return blob_size;
-    }
-    let bp_base: u64 = (32 * (6 + 7 * 2)) / 2;
-    let mut nlr = 0;
-    while (1_u64 << nlr) < n_padded_outputs {
-        nlr += 1;
-    }
-    nlr += 6;
-    let bp_size = 32 * (6 + 2 * nlr);
-    blob_size + (bp_base * n_padded_outputs).saturating_sub(bp_size) * 4 / 5
+    zephyr_primitives::transaction_weight(tx, blob_size).unwrap_or(blob_size as u64)
 }
 
 /// Daemon fee parameters for one priority.

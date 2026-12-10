@@ -15,8 +15,9 @@
 //!   records, reserve accounting, ring member resolution, and key images.
 //!
 //! In both modes the block package metadata is an independent cross check:
-//! the computed cumulative difficulty and `already_generated_coins` must
-//! equal the values the C++ node exported.
+//! the computed block weight (the `get_transaction_weight` sum), cumulative
+//! difficulty, and `already_generated_coins` must equal the values the C++
+//! node exported.
 //!
 //! Blocks are committed in batches of `batch_size`: each block is an atomic
 //! non durable redb commit, and every batch ends with one durable commit. A
@@ -355,6 +356,16 @@ impl ImportRun<'_> {
         let record =
             self.committer
                 .prepare(self.store, None, &package.block_blob, &package.tx_blobs)?;
+        // The exporter writes `get_block_weight(height)` of the source chain,
+        // the exact `get_transaction_weight` sum. A different recomputed
+        // weight means the median windows (and so the reward penalty of a
+        // later block) would drift from the source chain: fail closed.
+        if record.block_weight != package.block_weight {
+            return Err(invalid(format!(
+                "block weight {} differs from the exported {}",
+                record.block_weight, package.block_weight
+            )));
+        }
         if record.cumulative_difficulty != package.cumulative_difficulty {
             return Err(invalid(format!(
                 "cumulative difficulty {} differs from the exported {}",

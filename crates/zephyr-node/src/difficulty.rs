@@ -9,8 +9,13 @@
 //!   LWMA retarget used from hard fork 2 onward,
 //! - `epee::misc_utils::median`, the even-size averaging rule used for the
 //!   short term block weight window,
-//! - `Blockchain::update_next_cumulative_weight_limit` for the short chain
-//!   branch, i.e. the block weight median and the doubled weight limit.
+//! - `Blockchain::update_next_cumulative_weight_limit` and
+//!   `Blockchain::get_next_long_term_block_weight`: the short term median
+//!   over the last 100 block weights, the long term median over the last
+//!   100000 long term block weights once the chain is that long, the surge
+//!   factor cap, the full reward zone floor, and the doubled weight limit,
+//! - `epee::misc_utils::rolling_median_t`, the sliding window behind the
+//!   long term median cache.
 //!
 //! The window sizes were re-verified against `cryptonote_config.h` for
 //! `ZR-06`: `DIFFICULTY_BLOCKS_COUNT_V2` is defined as `DIFFICULTY_WINDOW_V2`
@@ -23,6 +28,8 @@
 //! fixed difficulty one, so it does not exercise the retarget arithmetic;
 //! the unit tests below pin the window bookkeeping and hand computed
 //! reference values instead.
+
+use std::collections::VecDeque;
 
 use zephyr_primitives::hardforks::{fork_version_for_height, schedule};
 use zephyr_primitives::Network;
@@ -49,10 +56,13 @@ pub const REWARD_BLOCKS_WINDOW: usize = 100;
 /// Size in blocks of the long term block weight window,
 /// `CRYPTONOTE_LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE`.
 pub const LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE: u64 = 100_000;
-/// Block weight that always receives the full reward, from
-/// `get_min_block_weight`. The C++ helper returns this single value for every
-/// hard fork version.
+/// Block weight that always receives the full reward,
+/// `CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5`, which `get_min_block_weight`
+/// returns for every hard fork version.
 pub const FULL_REWARD_ZONE: u64 = 300_000;
+/// `CRYPTONOTE_SHORT_TERM_BLOCK_WEIGHT_SURGE_FACTOR`: the effective median is
+/// at most this many times the long term effective median.
+pub const SHORT_TERM_BLOCK_WEIGHT_SURGE_FACTOR: u64 = 50;
 /// Target seconds per block after the first hard fork,
 /// `DIFFICULTY_TARGET_V2`.
 pub const DIFFICULTY_TARGET_V2: u64 = 120;
@@ -363,21 +373,239 @@ pub fn difficulty_window_start(chain_height: u64, count: usize) -> u64 {
     chain_height.saturating_sub(count as u64).max(1)
 }
 
+/// `get_min_block_weight(version)`: the block weight that always receives
+/// the full reward. The Zephyr helper returns
+/// `CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5` for every hard fork
+/// version, HF1 through HF11 (the V1 and V2 zones of the Monero code base
+/// are never used).
+#[must_use]
+pub const fn full_reward_zone(_version: u8) -> u64 {
+    FULL_REWARD_ZONE
+}
+
 /// Short term block weight median clamped to the full reward zone.
 ///
-/// This mirrors the `db_height < CRYPTONOTE_LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE`
-/// branch of `update_next_cumulative_weight_limit`, which is the branch taken
-/// by a node that stores fewer than one hundred thousand blocks. The result is
-/// never below [`FULL_REWARD_ZONE`].
+/// This is the `db_height < CRYPTONOTE_LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE`
+/// branch of `update_next_cumulative_weight_limit`. The result is never below
+/// [`FULL_REWARD_ZONE`]. Use [`block_weight_limits`] for a chain of any
+/// height.
 #[must_use]
 pub fn weight_median(weights: &[u64]) -> u64 {
-    median(weights).max(FULL_REWARD_ZONE)
+    block_weight_limits(weights, None).median
 }
 
 /// Cumulative block weight limit for the next block, twice the weight median.
 #[must_use]
 pub fn weight_limit(weights: &[u64]) -> u64 {
-    weight_median(weights) * 2
+    block_weight_limits(weights, None).limit
+}
+
+/// `m_long_term_effective_median_block_weight`: the long term median,
+/// never below `CRYPTONOTE_BLOCK_GRANTED_FULL_REWARD_ZONE_V5`.
+#[must_use]
+pub fn long_term_effective_median(long_term_median: u64) -> u64 {
+    long_term_median.max(FULL_REWARD_ZONE)
+}
+
+/// The block weight policy that applies to the next block, the state
+/// `Blockchain::update_next_cumulative_weight_limit` leaves behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockWeightLimits {
+    /// `m_current_block_cumul_weight_median`: the median weight
+    /// `get_block_reward` receives, never below the full reward zone.
+    pub median: u64,
+    /// `m_current_block_cumul_weight_limit`: twice the median.
+    pub limit: u64,
+    /// Median of the long term block weights of the last
+    /// `CRYPTONOTE_LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE` blocks, `None` while
+    /// the chain is shorter than that window.
+    pub long_term_median: Option<u64>,
+}
+
+impl BlockWeightLimits {
+    /// `get_next_long_term_block_weight(block_weight)` for the next block.
+    #[must_use]
+    pub fn next_long_term_block_weight(&self, block_weight: u64) -> u64 {
+        next_long_term_block_weight(block_weight, self.long_term_median)
+    }
+}
+
+/// `update_next_cumulative_weight_limit` for a chain whose last
+/// `CRYPTONOTE_REWARD_BLOCKS_WINDOW` block weights are `short_term_weights`.
+///
+/// `long_term_median` is the median of the long term weights of the last
+/// `CRYPTONOTE_LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE` blocks once the chain
+/// holds that many blocks, and `None` before. Without it the median is the
+/// short term median; with it the median is the short term median bounded
+/// below by the long term effective median and above by
+/// `CRYPTONOTE_SHORT_TERM_BLOCK_WEIGHT_SURGE_FACTOR` times that median. In
+/// both branches the result is raised to the full reward zone, and the
+/// limit is twice the median. The products wrap like the C++ `uint64_t`
+/// arithmetic.
+#[must_use]
+pub fn block_weight_limits(
+    short_term_weights: &[u64],
+    long_term_median: Option<u64>,
+) -> BlockWeightLimits {
+    // The hard fork version only selects `get_min_block_weight`, which is
+    // the same for every version.
+    let full_reward_zone = full_reward_zone(0);
+    let short_term_median = median(short_term_weights);
+    let mut median = match long_term_median {
+        None => short_term_median,
+        Some(long_term_median) => {
+            let effective = long_term_effective_median(long_term_median);
+            short_term_median
+                .max(effective)
+                .min(SHORT_TERM_BLOCK_WEIGHT_SURGE_FACTOR.wrapping_mul(effective))
+        }
+    };
+    if median <= full_reward_zone {
+        median = full_reward_zone;
+    }
+    BlockWeightLimits {
+        median,
+        limit: median.wrapping_mul(2),
+        long_term_median,
+    }
+}
+
+/// `Blockchain::get_next_long_term_block_weight(block_weight)`.
+///
+/// While the chain is shorter than the long term window (`long_term_median`
+/// is `None`) the long term weight is the block weight itself. Afterwards
+/// it is the block weight bounded to
+/// `[effective * 10 / 17, effective + effective * 7 / 10]`, where
+/// `effective` is the long term effective median.
+#[must_use]
+pub fn next_long_term_block_weight(block_weight: u64, long_term_median: Option<u64>) -> u64 {
+    let Some(long_term_median) = long_term_median else {
+        return block_weight;
+    };
+    let effective = long_term_effective_median(long_term_median);
+    let block_weight = block_weight.max(effective.wrapping_mul(10) / 17);
+    let short_term_constraint = effective.wrapping_add(effective.wrapping_mul(7) / 10);
+    block_weight.min(short_term_constraint)
+}
+
+/// The weight policy for the block after the store tip.
+///
+/// `db_height` is the C++ `m_db->height()`: the tip height plus one. The
+/// short term window is the weights of the last
+/// [`REWARD_BLOCKS_WINDOW`] blocks; from a `db_height` of
+/// [`LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE`] on, the long term median of the
+/// last [`LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE`] blocks applies as well.
+pub fn block_weight_limits_for_store(store: &NodeStore) -> Result<BlockWeightLimits, NodeError> {
+    let db_height = store.tip()?.map_or(0, |(height, _)| height + 1);
+    let short_term = store.recent_weights(REWARD_BLOCKS_WINDOW)?;
+    let long_term_median = if db_height < LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE {
+        None
+    } else {
+        let count = LONG_TERM_BLOCK_WEIGHT_WINDOW_SIZE.min(db_height);
+        Some(store.long_term_weight_median(db_height - count, count as usize)?)
+    };
+    Ok(block_weight_limits(&short_term, long_term_median))
+}
+
+/// A sliding window median with the `epee::misc_utils::rolling_median_t`
+/// semantics: the window keeps the last `capacity` inserted values, and the
+/// median of an even sized window is the overflow safe average of the two
+/// middle values, exactly like [`median`].
+///
+/// The values are kept sorted next to the insertion order, so an insert or
+/// eviction is a binary search plus one shift, and the median is a lookup.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RollingMedian {
+    capacity: usize,
+    window: VecDeque<u64>,
+    sorted: Vec<u64>,
+}
+
+impl RollingMedian {
+    /// An empty window of `capacity` values.
+    #[must_use]
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            window: VecDeque::with_capacity(capacity),
+            sorted: Vec::with_capacity(capacity),
+        }
+    }
+
+    /// A window of `capacity` values holding the last `capacity` of
+    /// `values`, built with one sort instead of one insert per value.
+    #[must_use]
+    pub fn from_values(capacity: usize, values: impl IntoIterator<Item = u64>) -> Self {
+        let mut window: VecDeque<u64> = values.into_iter().collect();
+        while window.len() > capacity {
+            window.pop_front();
+        }
+        let mut sorted: Vec<u64> = window.iter().copied().collect();
+        sorted.sort_unstable();
+        window.reserve(capacity - window.len());
+        sorted.reserve(capacity - sorted.len());
+        Self {
+            capacity,
+            window,
+            sorted,
+        }
+    }
+
+    /// The window capacity.
+    #[must_use]
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    /// The number of values in the window.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.window.len()
+    }
+
+    /// Whether the window is empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.window.is_empty()
+    }
+
+    /// Insert a value, evicting the oldest one once the window is full.
+    ///
+    /// Both the insertion and the eviction work at the upper end of the run
+    /// of equal values, so only larger values shift. Long term weights are
+    /// dominated by one clamped value, which keeps both steps cheap.
+    pub fn insert(&mut self, value: u64) {
+        if self.capacity == 0 {
+            return;
+        }
+        if self.window.len() == self.capacity {
+            if let Some(oldest) = self.window.pop_front() {
+                let end = self.sorted.partition_point(|&item| item <= oldest);
+                if end > 0 && self.sorted[end - 1] == oldest {
+                    self.sorted.remove(end - 1);
+                }
+            }
+        }
+        self.window.push_back(value);
+        let index = self.sorted.partition_point(|&item| item <= value);
+        self.sorted.insert(index, value);
+    }
+
+    /// The median of the window, zero when it is empty.
+    #[must_use]
+    pub fn median(&self) -> u64 {
+        let len = self.sorted.len();
+        if len == 0 {
+            return 0;
+        }
+        let n = len / 2;
+        if len % 2 == 1 {
+            self.sorted[n]
+        } else {
+            let (a, b) = (self.sorted[n - 1], self.sorted[n]);
+            a / 2 + b / 2 + ((a % 2) + (b % 2)) / 2
+        }
+    }
 }
 
 /// The 128 bit wide difficulty split used by the C++ `store_128` helper.

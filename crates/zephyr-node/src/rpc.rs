@@ -34,7 +34,7 @@ use zephyr_oracle::PricingRecord;
 use zephyr_primitives::hardforks::schedule;
 use zephyr_primitives::{fork_height_for_version, fork_version_for_height, Network};
 
-use crate::difficulty::{self, DIFFICULTY_TARGET_V2, REWARD_BLOCKS_WINDOW};
+use crate::difficulty::{self, DIFFICULTY_TARGET_V2};
 use crate::storage::{from_hex, to_hex, NodeError, NodeStore};
 
 /// JSON-RPC and core RPC error codes, from
@@ -223,9 +223,11 @@ impl<'a> RpcContext<'a> {
         let next_difficulty = self.next_difficulty()?;
         let (difficulty_low, wide_difficulty, difficulty_top) = difficulty::wide(next_difficulty);
 
-        let weights = self.store.recent_weights(REWARD_BLOCKS_WINDOW)?;
-        let weight_median = difficulty::weight_median(&weights);
-        let weight_limit = weight_median * 2;
+        // `get_current_cumulative_block_weight_median` and `_limit`: the
+        // short and long term weight policy for the next block.
+        let weight_limits = difficulty::block_weight_limits_for_store(self.store)?;
+        let weight_median = weight_limits.median;
+        let weight_limit = weight_limits.limit;
 
         let total_transactions = self.store.total_transactions()?;
         // `get_total_transactions() - height` in the C++ node counts the
@@ -516,6 +518,10 @@ impl<'a> RpcContext<'a> {
             .store
             .miner_tx_hash(height)?
             .map_or_else(String::new, |hash| to_hex(&hash));
+        let long_term_weight = self
+            .store
+            .long_term_weight(height)?
+            .unwrap_or(meta.block_weight);
         Ok(json!({
             "major_version": meta.major_version,
             "minor_version": meta.minor_version,
@@ -538,7 +544,7 @@ impl<'a> RpcContext<'a> {
             "block_weight": meta.block_weight,
             "num_txes": meta.tx_hashes.len(),
             "pow_hash": "",
-            "long_term_weight": meta.block_weight,
+            "long_term_weight": long_term_weight,
             "miner_tx_hash": miner_tx_hash,
             "rewards": [],
         }))

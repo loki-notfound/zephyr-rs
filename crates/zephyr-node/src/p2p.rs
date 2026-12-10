@@ -42,9 +42,9 @@ use zephyr_primitives::{Block, Network, Transaction};
 
 use crate::checkpoints::Checkpoints;
 use crate::difficulty::{
-    difficulty_blocks_count, difficulty_window_start, next_block_version,
-    next_difficulty_for_store, next_difficulty_for_window, weight_median, DIFFICULTY_BLOCKS_COUNT,
-    REWARD_BLOCKS_WINDOW,
+    block_weight_limits_for_store, difficulty_blocks_count, difficulty_window_start,
+    next_block_version, next_difficulty_for_store, next_difficulty_for_window,
+    DIFFICULTY_BLOCKS_COUNT,
 };
 use crate::storage::{to_hex, BlockRecord, Hash32, NodeError, NodeStore};
 use crate::validator::{
@@ -1859,7 +1859,13 @@ impl BlockCommitter {
         let mut transactions = Vec::with_capacity(tx_blobs.len());
         let mut transaction_map = HashMap::with_capacity(tx_blobs.len());
         let mut referenced_pricing = HashMap::new();
-        let mut block_weight = block.miner_tx.to_bytes().len() as u64;
+        // `handle_block_to_main_chain`: the cumulative block weight starts at
+        // `get_transaction_weight(miner_tx)` and adds
+        // `get_transaction_weight(tx, blob.size())` for every transaction,
+        // blob size plus the Bulletproof clawback, never the bare blob sizes.
+        let weight_error =
+            |error: zephyr_primitives::WeightError| invalid(format!("block weight: {error}"));
+        let mut block_weight = block.miner_tx.serialized_weight().map_err(weight_error)?;
         for (blob, hash) in tx_blobs.iter().zip(block.tx_hashes.iter()) {
             let blob = blob.as_ref();
             let transaction =
@@ -1881,7 +1887,10 @@ impl BlockCommitter {
                     referenced_pricing.insert(reference, pricing_record);
                 }
             }
-            block_weight = block_weight.saturating_add(blob.len() as u64);
+            let tx_weight = transaction.weight(blob.len()).map_err(weight_error)?;
+            block_weight = block_weight
+                .checked_add(tx_weight)
+                .ok_or_else(|| weight_error(zephyr_primitives::WeightError::Overflow))?;
             transaction_map.insert(*hash, transaction);
             transactions.push((*hash, blob.to_vec()));
         }
@@ -1898,15 +1907,26 @@ impl BlockCommitter {
         // `get_block_reward` from the emission curve; the coinbase output sum
         // mixes miner reward, fees, and yield outputs and is not the base
         // reward (`ZEPH-RS-11`).
-        let weights = store.recent_weights(REWARD_BLOCKS_WINDOW)?;
+        //
+        // The median is `m_current_block_cumul_weight_median` as
+        // `update_next_cumulative_weight_limit` leaves it after the parent:
+        // the short term median of the last 100 block weights, bounded by the
+        // long term median of the last 100000 long term weights once the
+        // chain is that long, and never below the full reward zone.
+        let weight_limits = block_weight_limits_for_store(store)?;
         let base_reward = match &parent_reserve {
             Some(snapshot) => Some(
                 block_reward(
-                    weight_median(&weights),
+                    weight_limits.median,
                     block_weight,
                     snapshot.already_generated_coins,
                 )
-                .ok_or_else(|| invalid("block weight exceeds the reward limit".to_owned()))?,
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "block weight {block_weight} exceeds the limit {}",
+                        weight_limits.limit
+                    ))
+                })?,
             ),
             None => None,
         };
@@ -1956,6 +1976,9 @@ impl BlockCommitter {
         record.cumulative_difficulty = validated.cumulative_difficulty;
         record.reward = coinbase_reward(&block);
         record.block_weight = block_weight;
+        // `get_next_long_term_block_weight`, evaluated against the same
+        // parent chain as the median above, as `add_block` stores it.
+        record.long_term_weight = Some(weight_limits.next_long_term_block_weight(block_weight));
         record.pricing_record = Some(block.header.pricing_record.clone());
         record.tx_hashes = block.tx_hashes.clone();
         record.transactions = transactions;

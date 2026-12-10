@@ -238,6 +238,13 @@ pub struct HeaderVector {
     /// Wide cumulative difficulty in hexadecimal.
     #[serde(default)]
     pub wide_cumulative_difficulty: String,
+    /// Block weight reported by the reference node, `get_block_weight`.
+    #[serde(default)]
+    pub block_weight: u64,
+    /// Long term block weight reported by the reference node,
+    /// `get_block_long_term_weight`.
+    #[serde(default)]
+    pub long_term_weight: u64,
 }
 
 /// Live `get_reserve_info` snapshot.
